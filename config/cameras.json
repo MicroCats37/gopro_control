@@ -1,0 +1,12 @@
+{
+  "cam1": {
+    "serial": "678504",
+    "full_serial": "C3461324678504",
+    "role": "stream_record"
+  },
+  "cam2": {
+    "serial": "035100",
+    "full_serial": "C3461325035100",
+    "role": "record"
+  }
+}
