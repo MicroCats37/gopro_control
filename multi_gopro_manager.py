@@ -28,11 +28,12 @@ class CameraNode:
 
 
 class MultiGoProManager:
-    """Controlador mínimo multi-cámara para validar varias GoPro por USB.
+    """Controlador multi-cámara para varias GoPro por USB.
 
-    Esta primera versión se concentra en conexión, estado y grabación.
-    Streaming y descargas se integrarán después de validar el control
-    simultáneo en hardware real.
+    Esta versión valida conexión, estado y grabación simultánea. Cada cámara
+    mantiene su propia sesión WiredGoPro y su propio lock. Si un comando de
+    shutter falla, reconstruimos únicamente la sesión de esa cámara y
+    reintentamos una vez, igual que en el controlador de una sola GoPro.
     """
 
     def __init__(self, config_path: str | Path = DEFAULT_CONFIG):
@@ -100,6 +101,28 @@ class MultiGoProManager:
         )
         return self._collect_results(results)
 
+    async def _reconnect_unlocked(self, camera: CameraNode) -> None:
+        """Reconstruye únicamente la sesión WiredGoPro de una cámara.
+
+        Este método se llama con camera.lock ya adquirido, por lo que no debe
+        volver a adquirir el lock ni llamar a connect().
+        """
+        if camera.gopro is not None:
+            try:
+                await camera.gopro.close()
+            except Exception:
+                pass
+
+        camera.gopro = None
+        camera.ip = None
+        await asyncio.sleep(0.75)
+
+        gopro = WiredGoPro(serial=camera.serial)
+        await gopro.open()
+        camera.gopro = gopro
+        camera.ip = str(gopro.ip_address)
+        await asyncio.sleep(0.5)
+
     async def disconnect(self, name: str) -> dict[str, Any]:
         camera = self._camera(name)
         async with camera.lock:
@@ -119,25 +142,28 @@ class MultiGoProManager:
         )
         return self._collect_results(results)
 
+    async def _state_unlocked(self, camera: CameraNode) -> dict[str, Any]:
+        self._require_connected(camera)
+        response = await camera.gopro.http_command.get_camera_state()
+        if not response.ok:
+            raise RuntimeError(
+                f"{camera.name}: no se pudo leer estado: {response.status}"
+            )
+
+        state = response.data or {}
+        return {
+            "camera": camera.name,
+            "serial": camera.serial,
+            "ip": camera.ip,
+            "status": str(response.status),
+            "recording": bool(state.get(StatusId.ENCODING, False)),
+            "video_duration_s": state.get(StatusId.VIDEO_ENCODING_DURATION, 0),
+        }
+
     async def get_state(self, name: str) -> dict[str, Any]:
         camera = self._camera(name)
         async with camera.lock:
-            self._require_connected(camera)
-            response = await camera.gopro.http_command.get_camera_state()
-            if not response.ok:
-                raise RuntimeError(
-                    f"{name}: no se pudo leer estado: {response.status}"
-                )
-
-            state = response.data or {}
-            return {
-                "camera": name,
-                "serial": camera.serial,
-                "ip": camera.ip,
-                "status": str(response.status),
-                "recording": bool(state.get(StatusId.ENCODING, False)),
-                "video_duration_s": state.get(StatusId.VIDEO_ENCODING_DURATION, 0),
-            }
+            return await self._state_unlocked(camera)
 
     async def get_state_all(self) -> dict[str, Any]:
         results = await asyncio.gather(
@@ -146,26 +172,61 @@ class MultiGoProManager:
         )
         return self._collect_results(results)
 
+    async def _attempt_start_unlocked(self, camera: CameraNode):
+        preset = await camera.gopro.http_command.load_preset_group(
+            group=proto.EnumPresetGroup.PRESET_GROUP_ID_VIDEO
+        )
+        if not preset.ok:
+            raise RuntimeError(
+                f"{camera.name}: no se pudo activar VIDEO: {preset.status}"
+            )
+
+        await asyncio.sleep(0.5)
+        return await camera.gopro.http_command.set_shutter(
+            shutter=constants.Toggle.ENABLE
+        )
+
     async def start_recording(self, name: str) -> dict[str, Any]:
         camera = self._camera(name)
         async with camera.lock:
             self._require_connected(camera)
 
-            preset = await camera.gopro.http_command.load_preset_group(
-                group=proto.EnumPresetGroup.PRESET_GROUP_ID_VIDEO
-            )
-            if not preset.ok:
-                raise RuntimeError(
-                    f"{name}: no se pudo activar VIDEO: {preset.status}"
-                )
+            # Evita reenviar ENABLE si la cámara ya está grabando realmente.
+            state_before = await self._state_unlocked(camera)
+            if state_before["recording"]:
+                return {
+                    "camera": name,
+                    "serial": camera.serial,
+                    "ip": camera.ip,
+                    "recording": True,
+                    "status": state_before["status"],
+                    "already_recording": True,
+                    "attempts": 0,
+                    "recovered_session": False,
+                }
 
-            await asyncio.sleep(0.5)
-            response = await camera.gopro.http_command.set_shutter(
-                shutter=constants.Toggle.ENABLE
-            )
+            response = await self._attempt_start_unlocked(camera)
+            attempts = 1
+            recovered_session = False
+
+            if not response.ok:
+                await self._reconnect_unlocked(camera)
+                response = await self._attempt_start_unlocked(camera)
+                attempts = 2
+                recovered_session = True
+
             if not response.ok:
                 raise RuntimeError(
-                    f"{name}: no se pudo iniciar grabación: {response.status}"
+                    f"{name}: no se pudo iniciar grabación después de "
+                    f"reconectar la sesión: {response.status}"
+                )
+
+            await asyncio.sleep(0.25)
+            state_after = await self._state_unlocked(camera)
+            if not state_after["recording"]:
+                raise RuntimeError(
+                    f"{name}: shutter respondió SUCCESS pero el estado no "
+                    "confirma grabación"
                 )
 
             return {
@@ -174,6 +235,9 @@ class MultiGoProManager:
                 "ip": camera.ip,
                 "recording": True,
                 "status": str(response.status),
+                "already_recording": False,
+                "attempts": attempts,
+                "recovered_session": recovered_session,
             }
 
     async def start_recording_all(self) -> dict[str, Any]:
@@ -183,16 +247,52 @@ class MultiGoProManager:
         )
         return self._collect_results(results)
 
+    async def _attempt_stop_unlocked(self, camera: CameraNode):
+        return await camera.gopro.http_command.set_shutter(
+            shutter=constants.Toggle.DISABLE
+        )
+
     async def stop_recording(self, name: str) -> dict[str, Any]:
         camera = self._camera(name)
         async with camera.lock:
             self._require_connected(camera)
-            response = await camera.gopro.http_command.set_shutter(
-                shutter=constants.Toggle.DISABLE
-            )
+
+            # Si la cámara nunca empezó a grabar, STOP es un no-op exitoso.
+            state_before = await self._state_unlocked(camera)
+            if not state_before["recording"]:
+                return {
+                    "camera": name,
+                    "serial": camera.serial,
+                    "ip": camera.ip,
+                    "recording": False,
+                    "status": state_before["status"],
+                    "already_stopped": True,
+                    "attempts": 0,
+                    "recovered_session": False,
+                }
+
+            response = await self._attempt_stop_unlocked(camera)
+            attempts = 1
+            recovered_session = False
+
+            if not response.ok:
+                await self._reconnect_unlocked(camera)
+                response = await self._attempt_stop_unlocked(camera)
+                attempts = 2
+                recovered_session = True
+
             if not response.ok:
                 raise RuntimeError(
-                    f"{name}: no se pudo detener grabación: {response.status}"
+                    f"{name}: no se pudo detener grabación después de "
+                    f"reconectar la sesión: {response.status}"
+                )
+
+            await asyncio.sleep(0.25)
+            state_after = await self._state_unlocked(camera)
+            if state_after["recording"]:
+                raise RuntimeError(
+                    f"{name}: shutter respondió SUCCESS pero el estado aún "
+                    "indica grabación"
                 )
 
             return {
@@ -201,6 +301,9 @@ class MultiGoProManager:
                 "ip": camera.ip,
                 "recording": False,
                 "status": str(response.status),
+                "already_stopped": False,
+                "attempts": attempts,
+                "recovered_session": recovered_session,
             }
 
     async def stop_recording_all(self) -> dict[str, Any]:
