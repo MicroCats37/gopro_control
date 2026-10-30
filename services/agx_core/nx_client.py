@@ -10,8 +10,16 @@ class NXGatewayClient:
     """Cliente de la API Edge Gateway ejecutándose en la Orin NX."""
 
     def __init__(self) -> None:
-        self.http_base = os.getenv("NX_GATEWAY_HTTP_BASE", "http://10.42.0.2:8001").rstrip("/")
-        self.ws_base = os.getenv("NX_GATEWAY_WS_BASE", "ws://10.42.0.2:8001").rstrip("/")
+        # Dirección validada del enlace privado AGX <-> NX.
+        # Puede sobrescribirse por variables de entorno para otros despliegues.
+        self.http_base = os.getenv(
+            "NX_GATEWAY_HTTP_BASE",
+            "http://10.42.0.133:8001",
+        ).rstrip("/")
+        self.ws_base = os.getenv(
+            "NX_GATEWAY_WS_BASE",
+            "ws://10.42.0.133:8001",
+        ).rstrip("/")
 
     async def request(
         self,
