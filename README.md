@@ -27,6 +27,30 @@ Raspberry Pi
   - ICM-20948
 ```
 
+## Red validada
+
+```text
+AGX Orin <-> Orin NX
+Red: 10.42.0.0/24
+AGX eno1: 10.42.0.1
+NX  eth1: 10.42.0.133
+
+Orin NX <-> Raspberry
+Red: 10.43.0.0/24
+NX eth0: 10.43.0.1
+Raspberry prevista: 10.43.0.2
+
+GoPro cam1 <-> NX
+GoPro: 172.25.104.51
+NX eth3: 172.25.104.52
+
+GoPro cam2 <-> NX
+GoPro: 172.21.100.51
+NX eth2: 172.21.100.52
+```
+
+La ruta por defecto de la NX debe permanecer por `eth1` hacia `10.42.0.1`. La interfaz `eth0` de sensores no debe crear una ruta por defecto.
+
 Leer primero:
 
 - `AGENTS.md`
@@ -64,14 +88,27 @@ El frontend debe conectarse a la AGX.
 - inventario GoPro: `config/cameras.json`
 - variables de red: `config/system.example.env`
 - MediaMTX en AGX: `streaming/mediamtx.yml`
+- ejemplo frontend: `frontend/.env.example`
 
 ## Estado de migración
 
-La arquitectura nueva todavía está en rama feature. La base histórica se conserva hasta validar en hardware la comunicación:
+Validado hasta ahora:
 
 ```text
-GoPro -> NX -> AGX
-Raspberry -> NX -> AGX
+cam1 + cam2 -> NX Edge Gateway
+NX <-> AGX por 10.42.0.0/24
+AGX Core -> NX API
+NX -> AGX Core
+MediaMTX ejecutándose en AGX
 ```
 
-No fusionar a `main` hasta terminar las pruebas físicas.
+Pendiente de validación:
+
+```text
+GoPro preview -> NX FFmpeg -> AGX MediaMTX
+Raspberry 10.43.0.2 -> NX -> AGX
+transferencia de media hacia almacenamiento AGX
+sincronización GPMF + GNSS + IMU
+```
+
+La arquitectura nueva continúa en rama feature. No fusionar a `main` hasta terminar las pruebas físicas.
