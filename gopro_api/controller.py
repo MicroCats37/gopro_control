@@ -1,0 +1,216 @@
+import asyncio
+from typing import Any
+
+from open_gopro import WiredGoPro
+from open_gopro.models.constants.statuses import StatusId
+
+from gopro_manager import GoProManager
+
+
+class CameraController(GoProManager):
+    """Controlador de una única GoPro identificado por camera_id y serial.
+
+    Hereda las capacidades ya validadas del GoProManager original
+    (configuración, grabación, media y streaming), pero elimina la
+    suposición de que solo existe una cámara en el sistema.
+    """
+
+    def __init__(self, camera_id: str, config: dict[str, Any]):
+        super().__init__()
+
+        self.camera_id = camera_id
+        self.enabled = bool(config.get("enabled", True))
+        self.model = config.get("model", "GoPro")
+        self.driver = config.get("driver", "open_gopro")
+        self.serial = config.get("serial")
+        self.full_serial = config.get("full_serial")
+        self.firmware = config.get("firmware")
+        self.role = config.get("role", "record")
+        self.notes = config.get("notes")
+
+        stream = config.get("stream", {})
+        self.stream_udp_port = int(stream.get("udp_port", 8554))
+        self.mediamtx_path = stream.get("mediamtx_path", f"gopro_{camera_id}")
+        self.stream_rtsp_url = f"rtsp://127.0.0.1:8554/{self.mediamtx_path}"
+
+        if self.enabled and not self.serial:
+            raise ValueError(
+                f"{camera_id}: una cámara habilitada debe tener serial configurado"
+            )
+
+    def descriptor(self) -> dict[str, Any]:
+        return {
+            "camera_id": self.camera_id,
+            "enabled": self.enabled,
+            "model": self.model,
+            "driver": self.driver,
+            "serial": self.serial,
+            "full_serial": self.full_serial,
+            "firmware": self.firmware,
+            "role": self.role,
+            "connected": bool(self.gopro is not None and self.gopro.is_open),
+            "ip": self.camera_ip,
+            "recording": self.recording,
+            "streaming": self.streaming,
+            "stream": {
+                "udp_port": self.stream_udp_port,
+                "mediamtx_path": self.mediamtx_path,
+                "rtsp_publish": self.stream_rtsp_url,
+                "webrtc_path": f"/{self.mediamtx_path}/",
+                "whep_path": f"/{self.mediamtx_path}/whep",
+            },
+            "notes": self.notes,
+        }
+
+    async def _new_wired_gopro(self) -> WiredGoPro:
+        if not self.enabled:
+            raise RuntimeError(f"{self.camera_id}: cámara deshabilitada")
+        if not self.serial:
+            raise RuntimeError(f"{self.camera_id}: serial no configurado")
+
+        gopro = WiredGoPro(serial=str(self.serial))
+        await gopro.open()
+        return gopro
+
+    async def connect(self):
+        async with self.lock:
+            if not self.enabled:
+                raise RuntimeError(f"{self.camera_id}: cámara deshabilitada")
+
+            if self.gopro is not None and self.gopro.is_open:
+                return {
+                    "camera_id": self.camera_id,
+                    "connected": True,
+                    "ip": self.camera_ip,
+                    "serial": self.serial,
+                    "message": "GoPro ya estaba conectada",
+                }
+
+            try:
+                self.gopro = await self._new_wired_gopro()
+                self.camera_ip = str(self.gopro.ip_address)
+
+                return {
+                    "camera_id": self.camera_id,
+                    "connected": True,
+                    "ip": self.camera_ip,
+                    "serial": self.serial,
+                    "message": "GoPro conectada correctamente",
+                }
+            except Exception:
+                if self.gopro is not None:
+                    try:
+                        await self.gopro.close()
+                    except Exception:
+                        pass
+                self.gopro = None
+                raise
+
+    async def _reconnect_control_unlocked(self):
+        """Reconstruye WiredGoPro manteniendo el serial de esta cámara."""
+        if self.gopro is not None:
+            try:
+                await self.gopro.close()
+            except Exception:
+                pass
+
+        self.gopro = None
+        await asyncio.sleep(0.75)
+        self.gopro = await self._new_wired_gopro()
+        self.camera_ip = str(self.gopro.ip_address)
+        self.recording = False
+
+    async def _restore_control_unlocked(self, restore: bool) -> bool:
+        """Restaura CONTROL después de MEDIA sobre la misma cámara física."""
+        if not restore:
+            return False
+
+        self.gopro = await self._new_wired_gopro()
+        self.camera_ip = str(self.gopro.ip_address)
+        await asyncio.sleep(0.5)
+        return True
+
+    async def get_state(self):
+        state = await super().get_state()
+        return {
+            "camera_id": self.camera_id,
+            "serial": self.serial,
+            **state,
+            "streaming": self.streaming,
+        }
+
+    async def get_battery_state(self) -> dict[str, Any]:
+        """Lee telemetría de batería directamente desde la GoPro.
+
+        Esta función no estima potencia en watts. Expone únicamente los
+        estados que la propia cámara publica mediante Open GoPro.
+        """
+        async with self.lock:
+            self._check_connection()
+
+            response = await self.gopro.http_command.get_camera_state()
+            if not response.ok:
+                raise RuntimeError(
+                    f"{self.camera_id}: no se pudo leer batería: {response.status}"
+                )
+
+            state = response.data or {}
+            battery_bars = state.get(StatusId.INTERNAL_BATTERY_BARS)
+
+            return {
+                "camera_id": self.camera_id,
+                "serial": self.serial,
+                "connected": True,
+                "ip": self.camera_ip,
+                "battery_present": bool(state.get(StatusId.BATTERY_PRESENT, False)),
+                "battery_percent": state.get(StatusId.INTERNAL_BATTERY_PERCENTAGE),
+                "battery_bars": self._format_value(battery_bars),
+                "overheating": bool(state.get(StatusId.OVERHEATING, False)),
+                "recording": bool(state.get(StatusId.ENCODING, False)),
+                "ready": bool(state.get(StatusId.READY, False)),
+                "usb_connected": bool(state.get(StatusId.USB_CONNECTED, False)),
+                "status": str(response.status),
+                "timestamp": self._timestamp(),
+            }
+
+    async def start_stream(self):
+        result = await super().start_stream()
+        if isinstance(result, dict):
+            result["camera_id"] = self.camera_id
+            result["serial"] = self.serial
+            result.setdefault("mediamtx", {})
+            result["mediamtx"].update(
+                {
+                    "path": self.mediamtx_path,
+                    "rtsp_publish": self.stream_rtsp_url,
+                    "webrtc_path": f"/{self.mediamtx_path}/",
+                    "whep_path": f"/{self.mediamtx_path}/whep",
+                }
+            )
+        return result
+
+    async def stop_stream(self):
+        result = await super().stop_stream()
+        if isinstance(result, dict):
+            result["camera_id"] = self.camera_id
+            result["serial"] = self.serial
+        return result
+
+    async def get_stream_status(self):
+        async with self.lock:
+            ffmpeg_running = (
+                self.ffmpeg_process is not None
+                and self.ffmpeg_process.returncode is None
+            )
+
+            return {
+                "camera_id": self.camera_id,
+                "serial": self.serial,
+                "streaming": self.streaming,
+                "ffmpeg_running": ffmpeg_running,
+                "udp_port": self.stream_udp_port,
+                "mediamtx_path": self.mediamtx_path,
+                "rtsp_publish": self.stream_rtsp_url,
+                "webrtc_path": f"/{self.mediamtx_path}/",
+                "whep_path": f"/{self.mediamtx_path}/whep",
+            }
