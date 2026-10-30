@@ -1,4 +1,5 @@
 import asyncio
+import os
 from typing import Any
 
 from open_gopro import WiredGoPro
@@ -13,6 +14,9 @@ class CameraController(GoProManager):
     Hereda las capacidades ya validadas del GoProManager original
     (configuración, grabación, media y streaming), pero elimina la
     suposición de que solo existe una cámara en el sistema.
+
+    En la arquitectura distribuida la NX recibe el preview de la GoPro y
+    publica RTSP hacia MediaMTX ejecutándose en la AGX Orin.
     """
 
     def __init__(self, camera_id: str, config: dict[str, Any]):
@@ -31,7 +35,15 @@ class CameraController(GoProManager):
         stream = config.get("stream", {})
         self.stream_udp_port = int(stream.get("udp_port", 8554))
         self.mediamtx_path = stream.get("mediamtx_path", f"gopro_{camera_id}")
-        self.stream_rtsp_url = f"rtsp://127.0.0.1:8554/{self.mediamtx_path}"
+
+        # MediaMTX vive en la AGX. Estas variables permiten cambiar IP sin
+        # tocar el código cuando se configure la red definitiva del tren.
+        rtsp_base = os.getenv("AGX_MEDIAMTX_RTSP_BASE", "rtsp://10.42.0.1:8554").rstrip("/")
+        self.mediamtx_api_url = os.getenv(
+            "AGX_MEDIAMTX_API_URL",
+            "http://10.42.0.1:9997",
+        ).rstrip("/")
+        self.stream_rtsp_url = f"{rtsp_base}/{self.mediamtx_path}"
 
         if self.enabled and not self.serial:
             raise ValueError(
@@ -56,8 +68,7 @@ class CameraController(GoProManager):
                 "udp_port": self.stream_udp_port,
                 "mediamtx_path": self.mediamtx_path,
                 "rtsp_publish": self.stream_rtsp_url,
-                "webrtc_path": f"/{self.mediamtx_path}/",
-                "whep_path": f"/{self.mediamtx_path}/whep",
+                "mediamtx_api": self.mediamtx_api_url,
             },
             "notes": self.notes,
         }
@@ -140,11 +151,7 @@ class CameraController(GoProManager):
         }
 
     async def get_battery_state(self) -> dict[str, Any]:
-        """Lee telemetría de batería directamente desde la GoPro.
-
-        Esta función no estima potencia en watts. Expone únicamente los
-        estados que la propia cámara publica mediante Open GoPro.
-        """
+        """Lee telemetría de batería directamente desde la GoPro."""
         async with self.lock:
             self._check_connection()
 
@@ -185,8 +192,7 @@ class CameraController(GoProManager):
                 {
                     "path": self.mediamtx_path,
                     "rtsp_publish": self.stream_rtsp_url,
-                    "webrtc_path": f"/{self.mediamtx_path}/",
-                    "whep_path": f"/{self.mediamtx_path}/whep",
+                    "mediamtx_api": self.mediamtx_api_url,
                 }
             )
         return result
@@ -213,6 +219,5 @@ class CameraController(GoProManager):
                 "udp_port": self.stream_udp_port,
                 "mediamtx_path": self.mediamtx_path,
                 "rtsp_publish": self.stream_rtsp_url,
-                "webrtc_path": f"/{self.mediamtx_path}/",
-                "whep_path": f"/{self.mediamtx_path}/whep",
+                "mediamtx_api": self.mediamtx_api_url,
             }
