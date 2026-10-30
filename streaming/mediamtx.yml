@@ -4,11 +4,31 @@
 
 logLevel: info
 
-# La NX necesita consultar esta API para confirmar que el path publicado
-# quedó ONLINE. En campo esta interfaz debe quedar accesible únicamente
-# desde la red Ethernet privada AGX <-> NX.
+# API administrativa. La NX la consulta para verificar que el path
+# publicado quedó ONLINE.
 api: yes
 apiAddress: :9997
+
+# Autenticación interna:
+# - publicación/lectura/playback siguen disponibles para los clientes
+#   del sistema;
+# - la API administrativa solo se permite desde localhost y la red
+#   privada AGX <-> NX (10.42.0.0/24).
+authMethod: internal
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+      - action: read
+      - action: playback
+
+  - user: any
+    pass:
+    ips: ["127.0.0.1", "::1", "10.42.0.0/24"]
+    permissions:
+      - action: api
 
 # WebRTC para consumo desde navegador/frontend servido por la AGX.
 webrtc: true
