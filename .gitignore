@@ -1,0 +1,29 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Datos y videos
+data/media/
+videos_gopro/
+*.mp4
+*.MP4
+*.mov
+
+# Logs
+*.log
+
+# IDE
+.vscode/
+.idea/
+
+# Sistema
+.DS_Store
+Thumbs.db
+
+# Variables sensibles
+.env
+*.key
+*.pem

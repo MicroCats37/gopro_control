@@ -1,0 +1,2167 @@
+import asyncio
+import time
+import httpx
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+from urllib.parse import quote
+
+from open_gopro import WiredGoPro
+from open_gopro.models import constants, proto
+
+from open_gopro.models.constants.settings import (
+    SettingId,
+    VideoResolution,
+    FramesPerSecond,
+    VideoLens,
+    Hypersmooth,
+    Gps,
+)
+
+from open_gopro.models.constants.statuses import StatusId
+
+BASE_DIR = Path(__file__).resolve().parent
+
+DATA_DIR = BASE_DIR / "data"
+MEDIA_DIR = DATA_DIR / "media"
+GPMF_DIR = DATA_DIR / "gpmf"
+
+class GoProManager:
+
+    def __init__(self):
+        self.gopro: WiredGoPro | None = None
+        self.camera_ip: str | None = None
+        
+        self.lock = asyncio.Lock()
+
+        self.recording = False
+        # Última configuración solicitada
+        self.video_config = None
+        
+        self.streaming = False
+        self.ffmpeg_process = None
+        
+        self.mediamtx_api_url = "http://127.0.0.1:9997"
+        self.mediamtx_path = "gopro"
+
+        self.stream_udp_port = 8554
+        self.stream_rtsp_url = "rtsp://127.0.0.1:8554/gopro"
+        
+        MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        GPMF_DIR.mkdir(parents=True, exist_ok=True)
+        
+    # =====================================================
+    # UTILIDADES
+    # =====================================================
+
+    def _check_connection(self):
+
+        if self.gopro is None or not self.gopro.is_open:
+            raise RuntimeError("La GoPro no está conectada")
+        
+    # =====================================================
+    # UTILIDADES HTTP
+    # =====================================================
+    # sirve para obtener la URL base de la cámara, que es http://IP:8080, donde IP es la dirección IP de la GoPro. 
+    # Si no se conoce la IP, lanza un error.    
+    def _camera_base_url(self):
+        if self.camera_ip is None:
+            raise RuntimeError(
+                "No se conoce todavía la IP de la GoPro. "
+                "Conecta la cámara al menos una vez."
+            )
+        return f"http://{self.camera_ip}:8080"
+
+    @staticmethod
+    def _timestamp():
+        return {
+            "utc": datetime.now(timezone.utc).isoformat(),
+            "unix_ns": time.time_ns(),
+            "monotonic_ns": time.monotonic_ns(),
+        }
+        
+    @staticmethod
+    def _format_value(value):
+        """
+        Convierte enums de Open GoPro en JSON legible.
+        """
+
+        if value is None:
+            return None
+
+        if isinstance(value, Enum):
+            return {
+                "name": value.name,
+                "value": value.value
+            }
+
+        return value
+
+    # =====================================================
+    # CONFIGURACIÓN REAL DE LA CÁMARA
+    # =====================================================
+    async def get_current_video_config(self):
+
+        async with self.lock:
+
+            self._check_connection()
+
+            response = (
+                await self.gopro.http_command.get_camera_state()
+            )
+
+            if not response.ok:
+                raise RuntimeError(
+                    f"No se pudo leer estado: {response.status}"
+                )
+
+            state = response.data or {}
+
+            return {
+                "ok": True,
+
+                "video": {
+                    "resolution": self._format_value(
+                        state.get(SettingId.VIDEO_RESOLUTION)
+                    ),
+
+                    "fps": self._format_value(
+                        state.get(SettingId.FRAMES_PER_SECOND)
+                    ),
+
+                    "lens": self._format_value(
+                        state.get(SettingId.VIDEO_LENS)
+                    ),
+
+                    "hypersmooth": self._format_value(
+                        state.get(SettingId.HYPERSMOOTH)
+                    ),
+
+                    "gps": self._format_value(
+                        state.get(SettingId.GPS)
+                    ),
+
+                    "aspect_ratio": self._format_value(
+                        state.get(SettingId.VIDEO_ASPECT_RATIO)
+                    ),
+                },
+
+                "status": {
+                    "encoding": self._format_value(
+                        state.get(StatusId.ENCODING)
+                    ),
+
+                    "gps_lock": self._format_value(
+                        state.get(StatusId.GPS_LOCK)
+                    ),
+
+                    "video_duration": self._format_value(
+                        state.get(StatusId.VIDEO_ENCODING_DURATION)
+                    ),
+                }
+            }
+
+    # =====================================================
+    # CONECTAR
+    # =====================================================
+
+    async def connect(self):
+
+        async with self.lock:
+            if self.gopro is not None and self.gopro.is_open:
+                return {
+                    "connected": True,
+                    "ip": self.camera_ip,
+                    "message": "GoPro ya estaba conectada"
+                }
+
+            try:
+                self.gopro = WiredGoPro()
+                await self.gopro.open()
+
+                self.camera_ip = str(self.gopro.ip_address)
+
+                return {
+                    "connected": True,
+                    "ip": self.camera_ip,
+                    "message": "GoPro conectada correctamente"
+                }
+
+            except Exception:
+                if self.gopro is not None:
+                    try:
+                        await self.gopro.close()
+                    except Exception:
+                        pass
+                self.gopro = None
+                raise
+
+    # =====================================================
+    # DESCONECTAR
+    # =====================================================
+
+    async def disconnect(self):
+
+        async with self.lock:
+            if self.gopro is None:
+                return {
+                    "connected": False,
+                    "message": "No había GoPro conectada"
+                }
+
+            try:
+                await self.gopro.close()
+
+            finally:
+                self.gopro = None
+                self.recording = False
+
+            return {
+                "connected": False,
+                "message": "GoPro desconectada"
+            }
+
+    # =====================================================
+    # ESTADO
+    # =====================================================
+    # este metodo devuelve el estado real de la cámara, no lo que cree el servicio 
+    # lo hace para poder sincronizar el estado del servicio con el de la cámara
+    # internamente el servicio mantiene una variable booleana que indica si la cámara está grabando o no, pero esto puede no reflejar la realidad si por ejemplo se reinicia la cámara o se desconecta y conecta nuevamente, para solucionarlo se implementa este método que consulta directamente a la cámara y devuelve su estado real, de esta manera el servicio puede actualizar su variable interna y reflejar el estado correcto de la cámara
+    # los estado que retorna son: connected, ip, ok, status, recording, gps_lock, video_duration_s, video_config_requested  
+    # entonces este método permite obtener el estado real de la cámara y sincronizarlo con el servicio
+    # como sincronizarlo con el servicio? bueno, el servicio tiene una variable booleana llamada recording que indica si la cámara está grabando o no, entonces cuando se llama a este método se obtiene el estado real de la cámara y se actualiza la variable recording del servicio con el valor real de la cámara, de esta manera el servicio siempre tendrá el estado correcto de la cámara y podrá reflejarlo en sus respuestas a los clientes
+    # solo cuando se llama a este método se actualiza la variable recording del servicio, entonces si la cámara está grabando y el servicio cree que no lo está, al llamar a este método se actualizará la variable recording del servicio a True, y viceversa
+    async def get_state(self):
+
+        async with self.lock:
+
+            self._check_connection()
+
+            response = (
+                await self.gopro.http_command.get_camera_state()
+            )
+
+            if not response.ok:
+                raise RuntimeError(
+                    f"No se pudo obtener estado: {response.status}"
+                )
+
+            state = response.data or {}
+
+            encoding = state.get(
+                StatusId.ENCODING,
+                False
+            )
+
+            gps_lock = state.get(
+                StatusId.GPS_LOCK,
+                False
+            )
+
+            video_duration = state.get(
+                StatusId.VIDEO_ENCODING_DURATION,
+                0
+            )
+
+            # Sincronizamos nuestra variable local
+            # con lo que dice realmente la GoPro.
+            self.recording = bool(encoding)
+
+            return {
+                "connected": True,
+                "ip": self.camera_ip,
+
+                "ok": response.ok,
+                "status": str(response.status),
+
+                "recording": bool(encoding),
+                "gps_lock": bool(gps_lock),
+
+                "video_duration_s": video_duration,
+
+                "video_config_requested": self.video_config,
+            }
+
+    # =====================================================
+    # CONFIGURAR VIDEO
+    # =====================================================
+
+    async def configure_video(
+        self,
+        resolution: str,
+        fps: int,
+        lens: str,
+        hypersmooth: str,
+        gps: bool,
+    ):
+
+        async with self.lock:
+
+            self._check_connection()
+
+            if self.recording:
+                raise RuntimeError(
+                    "No se puede cambiar la configuración mientras graba"
+                )
+
+            # -------------------------------------------------
+            # TABLAS DE CONVERSIÓN
+            # -------------------------------------------------
+
+            resolutions = {
+                "1080": VideoResolution.NUM_1080,
+                "2.7k": VideoResolution.NUM_2_7K,
+                "4k": VideoResolution.NUM_4K,
+                "5k": VideoResolution.NUM_5K,
+                "5.3k": VideoResolution.NUM_5_3K,
+            }
+
+            frame_rates = {
+                24: FramesPerSecond.NUM_24_0,
+                30: FramesPerSecond.NUM_30_0,
+                60: FramesPerSecond.NUM_60_0,
+                120: FramesPerSecond.NUM_120_0,
+                240: FramesPerSecond.NUM_240_0,
+            }
+
+            lenses = {
+                "wide": VideoLens.WIDE,
+                "linear": VideoLens.LINEAR,
+                "narrow": VideoLens.NARROW,
+                "superview": VideoLens.SUPERVIEW,
+            }
+
+            hypersmooth_modes = {
+                "off": Hypersmooth.OFF,
+                "low": Hypersmooth.LOW,
+                "high": Hypersmooth.HIGH,
+                "boost": Hypersmooth.BOOST,
+            }
+
+            # -------------------------------------------------
+            # VALIDACIÓN LOCAL
+            # -------------------------------------------------
+
+            resolution = resolution.lower()
+            lens = lens.lower()
+            hypersmooth = hypersmooth.lower()
+
+            if resolution not in resolutions:
+                raise ValueError(
+                    f"Resolución no soportada por API: {resolution}"
+                )
+
+            if fps not in frame_rates:
+                raise ValueError(
+                    f"FPS no soportado por API: {fps}"
+                )
+
+            if lens not in lenses:
+                raise ValueError(
+                    f"Lente no válido: {lens}"
+                )
+
+            if hypersmooth not in hypersmooth_modes:
+                raise ValueError(
+                    f"HyperSmooth no válido: {hypersmooth}"
+                )
+
+            # =================================================
+            # PONER CÁMARA EN VIDEO
+            # =================================================
+
+            preset = (
+                await self.gopro.http_command.load_preset_group(
+                    group=proto.EnumPresetGroup.PRESET_GROUP_ID_VIDEO
+                )
+            )
+
+            if not preset.ok:
+                raise RuntimeError(
+                    f"No se pudo activar VIDEO: {preset.status}"
+                )
+
+            await asyncio.sleep(1)
+
+            resultados = {}
+
+            # =================================================
+            # RESOLUCIÓN
+            # =================================================
+
+            response = (
+                await self.gopro.http_setting.video_resolution.set(
+                    resolutions[resolution]
+                )
+            )
+
+            resultados["resolution"] = str(response.status)
+
+            if not response.ok:
+                raise RuntimeError(
+                    f"Error configurando resolución: {response.status}"
+                )
+
+            await asyncio.sleep(0.5)
+
+            # =================================================
+            # FPS
+            # =================================================
+
+            response = (
+                await self.gopro.http_setting.frames_per_second.set(
+                    frame_rates[fps]
+                )
+            )
+
+            resultados["fps"] = str(response.status)
+
+            if not response.ok:
+                raise RuntimeError(
+                    f"Error configurando FPS: {response.status}. "
+                    "La combinación resolución/FPS puede no ser válida."
+                )
+
+            await asyncio.sleep(0.5)
+
+            # =================================================
+            # LENTE
+            # =================================================
+
+            response = (
+                await self.gopro.http_setting.video_lens.set(
+                    lenses[lens]
+                )
+            )
+
+            resultados["lens"] = str(response.status)
+
+            if not response.ok:
+                raise RuntimeError(
+                    f"Error configurando lente: {response.status}"
+                )
+
+            await asyncio.sleep(0.5)
+
+            # =================================================
+            # HYPERSMOOTH
+            # =================================================
+
+            response = (
+                await self.gopro.http_setting.hypersmooth.set(
+                    hypersmooth_modes[hypersmooth]
+                )
+            )
+
+            resultados["hypersmooth"] = str(response.status)
+
+            if not response.ok:
+                raise RuntimeError(
+                    f"Error configurando HyperSmooth: {response.status}"
+                )
+
+            await asyncio.sleep(0.5)
+
+            # =================================================
+            # GPS
+            # =================================================
+
+            gps_value = (
+                Gps.ON
+                if gps
+                else Gps.OFF
+            )
+
+            response = (
+                await self.gopro.http_setting.gps.set(
+                    gps_value
+                )
+            )
+
+            resultados["gps"] = str(response.status)
+
+            if not response.ok:
+                raise RuntimeError(
+                    f"Error configurando GPS: {response.status}"
+                )
+
+            # Configuración almacenada localmente
+            self.video_config = {
+                "resolution": resolution,
+                "fps": fps,
+                "lens": lens,
+                "hypersmooth": hypersmooth,
+                "gps": gps,
+            }
+
+            return {
+                "ok": True,
+                "message": "Configuración aplicada",
+                "config": self.video_config,
+                "results": resultados,
+            }
+            
+    # =========================================================
+    # RECONEXIÓN INTERNA DEL CANAL DE CONTROL GOPRO
+    # =========================================================
+    async def _reconnect_control_unlocked(self):
+        """
+        Cierra y vuelve a abrir la sesión WiredGoPro.
+
+        IMPORTANTE:
+        Este método NO utiliza self.lock porque está diseñado para
+        ser llamado desde métodos que ya tienen adquirido el lock.
+
+        No debemos llamar aquí a:
+
+            await self.connect()
+
+        porque connect() también intenta adquirir self.lock y eso
+        produciría un deadlock.
+
+        Esta reconexión es útil cuando la GoPro sigue físicamente
+        conectada por USB, pero la sesión HTTP/control queda en un
+        estado donde determinados comandos (por ejemplo shutter)
+        empiezan a responder ErrorCode.ERROR.
+        """
+
+        print(
+            "[GoPro] Reiniciando sesión de control WiredGoPro..."
+        )
+
+        # -----------------------------------------------------
+        # Cerrar la sesión actual
+        # -----------------------------------------------------
+        if self.gopro is not None:
+            try:
+                await self.gopro.close()
+
+            except Exception as error:
+                # Un fallo al cerrar no debe impedir que intentemos
+                # crear una conexión nueva.
+                print(
+                    "[GoPro] Advertencia al cerrar sesión anterior:",
+                    repr(error),
+                )
+
+        # Eliminamos la referencia anterior antes de crear otra.
+        self.gopro = None
+
+        # Damos tiempo al USB/HTTP de la cámara para liberar
+        # completamente la sesión anterior.
+        await asyncio.sleep(0.75)
+
+        # -----------------------------------------------------
+        # Crear una nueva sesión
+        # -----------------------------------------------------
+        new_gopro = WiredGoPro()
+
+        await new_gopro.open()
+
+        self.gopro = new_gopro
+
+        # Actualizamos nuevamente la IP USB de la cámara.
+        self.camera_ip = str(
+            self.gopro.ip_address
+        )
+
+        # Una sesión recién creada no debe considerarse grabando
+        # hasta que nosotros abramos nuevamente el shutter.
+        self.recording = False
+
+        print(
+            "[GoPro] Nueva sesión de control abierta.",
+            "IP:",
+            self.camera_ip,
+        )
+
+    # =========================================================
+    # INICIAR GRABACIÓN
+    # =========================================================
+    async def start_recording(self):
+        """
+        Inicia una grabación de video en la GoPro.
+
+        Estrategia de recuperación:
+
+            Intento normal
+                ↓
+            preset VIDEO
+                ↓
+            shutter ENABLE
+                ↓
+            ¿SUCCESS?
+            ├── Sí -> grabando
+            │
+            └── No
+                    ↓
+            reconstruir WiredGoPro
+                    ↓
+            volver a cargar VIDEO
+                    ↓
+            segundo intento shutter
+
+        Esto evita que una sesión de control degradada obligue al
+        operador a reiniciar FastAPI manualmente.
+        """
+
+        async with self.lock:
+
+            # -------------------------------------------------
+            # Verificar conexión
+            # -------------------------------------------------
+            self._check_connection()
+
+
+            # -------------------------------------------------
+            # Si nuestro servicio ya considera que está grabando
+            # no volvemos a mandar shutter ENABLE.
+            # -------------------------------------------------
+            if self.recording:
+                return {
+                    "ok": True,
+                    "recording": True,
+                    "message":
+                        "La cámara ya estaba grabando",
+                }
+
+
+            # -------------------------------------------------
+            # STREAM y RECORD son modos excluyentes.
+            # -------------------------------------------------
+            if self.streaming:
+                raise RuntimeError(
+                    "No se puede iniciar grabación mientras "
+                    "STREAM está activo."
+                )
+
+
+            # =================================================
+            # Función interna para realizar UN intento
+            # =================================================
+            async def attempt_start():
+                """
+                Carga el preset VIDEO y posteriormente envía
+                shutter ENABLE.
+
+                Devuelve:
+                    response
+                    timestamp before
+                    timestamp after
+                """
+
+                # ---------------------------------------------
+                # Garantizar modo VIDEO
+                # ---------------------------------------------
+                preset = (
+                    await self.gopro.http_command
+                    .load_preset_group(
+                        group=(
+                            proto.EnumPresetGroup
+                            .PRESET_GROUP_ID_VIDEO
+                        )
+                    )
+                )
+
+                if not preset.ok:
+                    raise RuntimeError(
+                        "No se pudo activar VIDEO: "
+                        f"{preset.status}"
+                    )
+
+                # La GoPro necesita un pequeño tiempo para
+                # terminar de cambiar al grupo VIDEO.
+                await asyncio.sleep(0.5)
+
+
+                # ---------------------------------------------
+                # Timestamp inmediatamente antes de shutter
+                # ---------------------------------------------
+                before = self._timestamp()
+
+
+                # ---------------------------------------------
+                # Abrir shutter
+                # ---------------------------------------------
+                response = (
+                    await self.gopro.http_command
+                    .set_shutter(
+                        shutter=
+                            constants.Toggle.ENABLE
+                    )
+                )
+
+
+                # ---------------------------------------------
+                # Timestamp inmediatamente después
+                # ---------------------------------------------
+                after = self._timestamp()
+
+
+                return (
+                    response,
+                    before,
+                    after,
+                )
+
+
+            # =================================================
+            # PRIMER INTENTO
+            # =================================================
+
+            print(
+                "[GoPro] Intentando iniciar grabación..."
+            )
+
+            (
+                response,
+                before,
+                after,
+            ) = await attempt_start()
+
+
+            recovered_session = False
+            attempts = 1
+
+
+            # =================================================
+            # RECUPERACIÓN AUTOMÁTICA
+            # =================================================
+            #
+            # Ya comprobamos experimentalmente que una sesión
+            # WiredGoPro nueva permite grabar aunque la sesión
+            # persistente anterior devuelva ErrorCode.ERROR.
+            #
+            if not response.ok:
+
+                print(
+                    "[GoPro] Primer shutter ENABLE falló:",
+                    response.status,
+                )
+
+                print(
+                    "[GoPro] Se intentará recuperar "
+                    "la sesión automáticamente."
+                )
+
+
+                # ---------------------------------------------
+                # Reconstruimos el canal de control
+                # ---------------------------------------------
+                await self._reconnect_control_unlocked()
+
+
+                # Un pequeño margen adicional después del OPEN.
+                await asyncio.sleep(0.5)
+
+
+                # ---------------------------------------------
+                # SEGUNDO INTENTO
+                # ---------------------------------------------
+                (
+                    response,
+                    before,
+                    after,
+                ) = await attempt_start()
+
+
+                recovered_session = True
+                attempts = 2
+
+
+            # =================================================
+            # Si también falla con una sesión nueva,
+            # devolvemos el error real.
+            # =================================================
+            if not response.ok:
+                raise RuntimeError(
+                    "No se pudo iniciar grabación "
+                    "después de reconstruir la sesión: "
+                    f"{response.status}"
+                )
+
+
+            # =================================================
+            # GRABACIÓN INICIADA
+            # =================================================
+
+            self.recording = True
+
+
+            command_round_trip_ms = (
+                after["monotonic_ns"]
+                - before["monotonic_ns"]
+            ) / 1_000_000
+
+
+            print(
+                "[GoPro] Grabación iniciada.",
+                "Round trip:",
+                command_round_trip_ms,
+                "ms",
+            )
+
+
+            return {
+                "ok": True,
+
+                "recording": True,
+
+                "status":
+                    str(response.status),
+
+                "timestamp_before_command":
+                    before,
+
+                "timestamp_after_response":
+                    after,
+
+                "command_round_trip_ms":
+                    command_round_trip_ms,
+
+                # Información diagnóstica útil.
+                "control_session_recovered":
+                    recovered_session,
+
+                "attempts":
+                    attempts,
+            }
+
+    # =====================================================
+    # DETENER GRABACIÓN
+    # =====================================================
+
+    async def stop_recording(self):
+
+        async with self.lock:
+
+            self._check_connection()
+
+            if not self.recording:
+
+                return {
+                    "ok": True,
+                    "recording": False,
+                    "message": "Según el servicio, la cámara no estaba grabando"
+                }
+
+            before = self._timestamp()
+
+            response = (
+                await self.gopro.http_command.set_shutter(
+                    shutter=constants.Toggle.DISABLE
+                )
+            )
+
+            after = self._timestamp()
+
+            if not response.ok:
+
+                raise RuntimeError(
+                    f"No se pudo detener grabación: {response.status}"
+                )
+
+            self.recording = False
+
+            return {
+                "ok": True,
+                "recording": False,
+                "status": str(response.status),
+                "timestamp_before_command": before,
+                "timestamp_after_response": after,
+                "command_round_trip_ms": (
+                    after["monotonic_ns"]
+                    - before["monotonic_ns"]
+                ) / 1_000_000,
+            }
+            
+    # =====================================================
+    # FORMATEAR MEDIA
+    # =====================================================
+    @staticmethod
+    def _media_to_dict(media):
+
+        filename = media.filename
+
+        extension = Path(filename).suffix.lower()
+
+        if extension == ".mp4":
+            media_type = "video"
+
+        elif extension in (".jpg", ".jpeg"):
+            media_type = "photo"
+
+        else:
+            media_type = "other"
+
+        try:
+
+            timestamp = int(media.creation_timestamp)
+
+            creation_utc = datetime.fromtimestamp(
+                timestamp,
+                tz=timezone.utc
+            ).isoformat()
+
+        except Exception:
+
+            creation_utc = None
+
+        return {
+            "filename": filename,
+            "type": media_type,
+            "creation_timestamp": media.creation_timestamp,
+            "creation_utc": creation_utc,
+            "modified_time": media.modified_time,
+        }
+
+    # =====================================================
+    # MEDIA LIST - HTTP DIRECTO
+    # =====================================================
+    async def _list_media_http(
+        self,
+        media_type="all"
+    ):
+
+        url = (
+            f"{self._camera_base_url()}"
+            "/gopro/media/list"
+        )
+
+        timeout = httpx.Timeout(
+            connect=5.0,
+            read=20.0,
+            write=20.0,
+            pool=5.0
+        )
+
+        async with httpx.AsyncClient(
+            timeout=timeout
+        ) as client:
+
+            response = await client.get(url)
+
+            if response.status_code != 200:
+
+                raise RuntimeError(
+                    f"GoPro respondió HTTP "
+                    f"{response.status_code}: "
+                    f"{response.text}"
+                )
+
+            data = response.json()
+
+        # GoPro a veces responde 200 pero con:
+        # {"message": "Unknown Error."}
+
+        if (
+            isinstance(data, dict)
+            and "message" in data
+            and "media" not in data
+        ):
+
+            raise RuntimeError(
+                f"GoPro Media API: "
+                f"{data.get('message')}"
+            )
+
+        archivos = []
+
+        for carpeta in data.get(
+            "media",
+            []
+        ):
+
+            directorio = carpeta.get(
+                "d",
+                ""
+            )
+
+            for archivo in carpeta.get(
+                "fs",
+                []
+            ):
+
+                nombre = archivo.get(
+                    "n",
+                    ""
+                )
+
+                extension = (
+                    Path(nombre)
+                    .suffix
+                    .lower()
+                )
+
+                if extension == ".mp4":
+
+                    tipo = "video"
+
+                elif extension in (
+                    ".jpg",
+                    ".jpeg"
+                ):
+
+                    tipo = "photo"
+
+                else:
+
+                    tipo = "other"
+
+                if (
+                    media_type != "all"
+                    and tipo != media_type
+                ):
+                    continue
+
+                size_bytes = int(
+                    archivo.get("s", 0)
+                )
+
+                archivos.append(
+                    {
+                        "filename":
+                            f"{directorio}/{nombre}",
+
+                        "directory":
+                            directorio,
+
+                        "name":
+                            nombre,
+
+                        "type":
+                            tipo,
+
+                        "creation_timestamp":
+                            archivo.get("cre"),
+
+                        "modified_timestamp":
+                            archivo.get("mod"),
+
+                        "size_bytes":
+                            size_bytes,
+
+                        "size_mb":
+                            round(
+                                size_bytes
+                                / 1024
+                                / 1024,
+                                2
+                            ),
+                    }
+                )
+
+        # Más reciente primero
+        archivos.sort(
+            key=lambda item: int(
+                item["creation_timestamp"]
+                or 0
+            ),
+            reverse=True
+        )
+
+        return {
+            "ok": True,
+            "camera_ip": self.camera_ip,
+            "count": len(archivos),
+            "videos": sum(
+                x["type"] == "video"
+                for x in archivos
+            ),
+            "photos": sum(
+                x["type"] == "photo"
+                for x in archivos
+            ),
+            "files": archivos,
+        }
+
+    # =====================================================
+    # LISTAR MEDIOS - AUTOMÁTICO
+    # =====================================================
+
+    async def list_media(
+        self,
+        media_type="all"
+    ):
+
+        async with self.lock:
+
+            restore_control = (
+                await self._enter_media_mode_unlocked()
+            )
+            
+            if self.streaming:
+                raise RuntimeError(
+                    "No se puede acceder a MEDIA mientras STREAM está activo."
+                )
+
+            try:
+
+                result = await self._list_media_http(
+                    media_type=media_type
+                )
+
+            finally:
+
+                if restore_control:
+
+                    await self._restore_control_unlocked(
+                        True
+                    )
+
+            result["control_restored"] = (
+                restore_control
+            )
+
+            return result
+
+    # =====================================================
+    # OBTENER ÚLTIMO MEDIO
+    # =====================================================
+    async def get_latest_media(self, media_type="video"):
+        async with self.lock:
+            restore_control = (
+                await self._enter_media_mode_unlocked()
+            )
+            if self.streaming:
+                raise RuntimeError(
+                    "No se puede acceder a MEDIA mientras STREAM está activo."
+                )
+
+            try:
+                result = await self._list_media_http(
+                    media_type=media_type
+                )
+                archivos = result["files"]
+
+                if not archivos:
+
+                    raise RuntimeError(
+                        f"No existen archivos "
+                        f"de tipo {media_type}"
+                    )
+
+                ultimo = archivos[0]
+
+            finally:
+                if restore_control:
+                    await self._restore_control_unlocked(
+                        True
+                    )
+
+            return {
+                "ok": True,
+                "control_restored":
+                    restore_control,
+                **ultimo
+            }
+    
+    # =====================================================
+    # DESCARGA HTTP INTERNA
+    # =====================================================
+
+    async def _download_media_http(
+        self,
+        camera_file: str,
+        local_name: str | None = None
+    ):
+
+        if self.camera_ip is None:
+            raise RuntimeError(
+                "No se conoce la IP de la GoPro."
+            )
+
+        # Ejemplo:
+        # camera_file =
+        # 100GOPRO/GX010611.MP4
+
+        camera_path = quote(
+            camera_file,
+            safe="/"
+        )
+
+        url = (
+            f"http://{self.camera_ip}:8080"
+            f"/videos/DCIM/{camera_path}"
+        )
+
+        if local_name:
+
+            nombre_local = Path(
+                local_name
+            ).name
+
+        else:
+
+            nombre_local = Path(
+                camera_file
+            ).name
+
+        destino = (
+            MEDIA_DIR
+            / nombre_local
+        )
+
+        destino.parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        # Durante descarga usamos .part.
+        # Así un corte de energía no deja
+        # un MP4 aparentemente válido.
+
+        temporal = Path(
+            str(destino) + ".part"
+        )
+
+        timeout = httpx.Timeout(
+            connect=5.0,
+            read=60.0,
+            write=60.0,
+            pool=5.0
+        )
+
+        bytes_descargados = 0
+        expected_size = None
+
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=True
+        ) as client:
+
+            async with client.stream(
+                "GET",
+                url
+            ) as response:
+
+                response.raise_for_status()
+
+                content_length = (
+                    response.headers.get(
+                        "Content-Length"
+                    )
+                )
+
+                if content_length:
+
+                    expected_size = int(
+                        content_length
+                    )
+
+                with open(
+                    temporal,
+                    "wb"
+                ) as file:
+
+                    async for chunk in (
+                        response.aiter_bytes(
+                            chunk_size=1024 * 1024
+                        )
+                    ):
+
+                        file.write(chunk)
+
+                        bytes_descargados += len(
+                            chunk
+                        )
+
+        # Validación de tamaño
+        if (
+            expected_size is not None
+            and bytes_descargados
+            != expected_size
+        ):
+
+            temporal.unlink(
+                missing_ok=True
+            )
+
+            raise RuntimeError(
+                "Descarga incompleta. "
+                f"Esperados {expected_size} bytes, "
+                f"recibidos {bytes_descargados}."
+            )
+
+        # Renombrado atómico al terminar
+        temporal.replace(destino)
+
+        return {
+            "ok": True,
+            "camera_file": camera_file,
+            "local_file": str(destino),
+            "size_bytes": bytes_descargados,
+            "size_mb": round(
+                bytes_descargados
+                / 1024
+                / 1024,
+                2
+            )
+        }
+    
+    # =====================================================
+    # METADATA DE UN ARCHIVO
+    # =====================================================
+    async def get_media_metadata(self, camera_file: str):
+
+        async with self.lock:
+
+            self._check_connection()
+
+            response = (
+                await self.gopro.http_command.get_media_metadata(
+                    path=camera_file
+                )
+            )
+
+            if not response.ok or response.data is None:
+
+                raise RuntimeError(
+                    f"No se pudo obtener metadata: {response.status}"
+                )
+
+            return {
+                "ok": True,
+                "camera_file": camera_file,
+                "metadata": response.data.model_dump(
+                    mode="json"
+                ),
+            }
+
+
+    # =====================================================
+    # DESCARGAR ARCHIVO
+    # =====================================================
+    async def download_media(
+        self,
+        camera_file: str,
+        local_name: str | None = None
+    ):
+
+        async with self.lock:
+            restore_control = (
+                await self._enter_media_mode_unlocked()
+            )
+
+            try:
+                result = (
+                    await self._download_media_http(
+                        camera_file=camera_file,
+                        local_name=local_name
+                    )
+                )
+
+            finally:
+                if restore_control:
+
+                    await self._restore_control_unlocked(
+                        True
+                    )
+
+            result["control_restored"] = (
+                restore_control
+            )
+
+            return result
+
+    # =====================================================
+    # DESCARGAR GPMF
+    # =====================================================
+
+    async def download_gpmf(self, camera_file: str):
+
+        async with self.lock:
+
+            self._check_connection()
+
+        nombre = (
+            Path(camera_file).stem
+            + ".gpmf"
+        )
+
+        destino = GPMF_DIR / nombre
+
+        response = (
+            await self.gopro.http_command.get_gpmf_data(
+                camera_file=camera_file,
+                local_file=destino
+            )
+        )
+
+        if not response.ok:
+
+            raise RuntimeError(
+                f"No se pudo obtener GPMF: {response.status}"
+            )
+
+        if not destino.exists():
+
+            raise RuntimeError(
+                "GPMF no apareció en disco"
+            )
+
+        return {
+            "ok": True,
+            "camera_file": camera_file,
+            "gpmf_file": str(destino),
+            "size_bytes": destino.stat().st_size,
+        }
+        
+    # =====================================================
+    # CAMBIO CONTROL -> MEDIA
+    # =====================================================
+
+    async def _enter_media_mode_unlocked(self) -> bool:
+        """
+        Cierra temporalmente WiredGoPro para dejar disponible
+        el servidor de medios HTTP de la HERO10.
+
+        Retorna True si había una sesión CONTROL activa.
+        """
+
+        was_control_connected = (
+            self.gopro is not None
+            and self.gopro.is_open
+        )
+
+        if not was_control_connected:
+            return False
+
+        if self.recording:
+            raise RuntimeError(
+                "No se puede entrar en modo MEDIA mientras "
+                "la GoPro está grabando."
+            )
+
+        await self.gopro.close()
+
+        self.gopro = None
+        self.recording = False
+
+        # Tiempo para que la HERO10 libere el Media API
+        await asyncio.sleep(1.0)
+
+        return True
+
+
+    # =====================================================
+    # CAMBIO MEDIA -> CONTROL
+    # =====================================================
+
+    async def _restore_control_unlocked(
+        self,
+        restore: bool
+    ) -> bool:
+
+        if not restore:
+            return False
+
+        self.gopro = WiredGoPro()
+
+        await self.gopro.open()
+
+        self.camera_ip = str(
+            self.gopro.ip_address
+        )
+
+        # Pequeño tiempo de estabilización
+        await asyncio.sleep(0.5)
+
+        return True
+    
+    # =====================================================
+    # DESCARGAR ÚLTIMO MEDIO
+    # =====================================================
+    async def download_latest_media(self, media_type="video", local_name=None):
+        async with self.lock:
+            restore_control = (
+                await self._enter_media_mode_unlocked()
+            )
+
+            try:
+                media = await self._list_media_http(
+                    media_type=media_type
+                )
+
+                archivos = media["files"]
+
+                if not archivos:
+                    raise RuntimeError(
+                        f"No existen archivos "
+                        f"de tipo {media_type}"
+                    )
+
+                ultimo = archivos[0]
+
+                descarga = (
+                    await self._download_media_http(
+                        camera_file=
+                            ultimo["filename"],
+
+                        local_name=
+                            local_name
+                    )
+                )
+
+            finally:
+                if restore_control:
+                    await self._restore_control_unlocked(
+                        True
+                    )
+
+            return {
+                "ok": True,
+                "media": ultimo,
+                "download": descarga,
+                "control_restored":
+                    restore_control
+            }
+    
+    # =====================================================
+    # MEDIA MTX STREAM
+    # =====================================================
+    async def _wait_mediamtx_stream_unlocked(
+        self,
+        timeout: float = 10.0,
+    ) -> bool:
+        """
+        Espera hasta que MediaMTX confirme que el path "gopro"
+        está realmente disponible y online.
+
+        Este método se utiliza durante POST /stream/start.
+
+        La idea es no responder "streaming iniciado" solamente
+        porque:
+
+            - la GoPro aceptó Preview ON
+            - FFmpeg sigue ejecutándose
+
+        Queremos comprobar toda la cadena:
+
+            GoPro
+            ↓
+            UDP
+            ↓
+            FFmpeg
+            ↓
+            RTSP
+            ↓
+            MediaMTX /gopro
+            ↓
+            ONLINE
+
+        Parameters
+        ----------
+        timeout:
+            Tiempo máximo, en segundos, que esperamos a que
+            MediaMTX indique que el stream está disponible.
+
+        Returns
+        -------
+        bool:
+            True  -> MediaMTX confirmó el stream.
+            False -> venció el timeout sin confirmar el stream.
+
+        Nota
+        ----
+        El sufijo "_unlocked" significa que este método NO utiliza
+        "async with self.lock".
+
+        Esto es intencional porque start_stream() ya tiene tomado
+        self.lock. Si intentáramos adquirirlo nuevamente,
+        podríamos producir un deadlock.
+        """
+
+        # Calculamos el instante límite usando monotonic().
+        #
+        # monotonic() es preferible a time.time() para medir
+        # intervalos porque no se ve afectado por ajustes del
+        # reloj del sistema.
+        deadline = time.monotonic() + timeout
+
+        # Creamos un cliente HTTP únicamente para consultar
+        # la API local de MediaMTX.
+        async with httpx.AsyncClient(
+            timeout=1.5
+        ) as client:
+
+            # Seguiremos consultando hasta alcanzar el timeout.
+            while time.monotonic() < deadline:
+
+                try:
+
+                    response = await client.get(
+                        f"{self.mediamtx_api_url}/v3/paths/list"
+                    )
+
+                    # Solo procesamos la respuesta si MediaMTX
+                    # contestó correctamente.
+                    if response.status_code == 200:
+
+                        data = response.json()
+
+                        # MediaMTX devuelve una lista de paths.
+                        for path in data.get("items", []):
+
+                            # Buscamos exclusivamente nuestro path.
+                            if path.get("name") != self.mediamtx_path:
+                                continue
+
+                            # MediaMTX v1.21.x proporciona varios
+                            # indicadores relacionados con el estado.
+                            #
+                            # En nuestra versión hemos visto:
+                            #
+                            # ready
+                            # available
+                            # online
+                            #
+                            # Para considerar el stream válido,
+                            # "online" es el indicador principal.
+                            online = path.get("online", False)
+
+                            available = path.get(
+                                "available",
+                                False,
+                            )
+
+                            ready = path.get(
+                                "ready",
+                                False,
+                            )
+
+                            # Con que MediaMTX lo considere online
+                            # o disponible podemos aceptar el stream.
+                            if online or available or ready:
+
+                                print(
+                                    "MediaMTX confirmó "
+                                    f"path '{self.mediamtx_path}' ONLINE."
+                                )
+
+                                return True
+
+                except httpx.RequestError as exc:
+
+                    # MediaMTX podría estar arrancando todavía.
+                    # No abortamos inmediatamente.
+                    print(
+                        "Esperando MediaMTX:",
+                        exc,
+                    )
+
+                except Exception as exc:
+
+                    # Una respuesta inesperada tampoco debe tumbar
+                    # inmediatamente el procedimiento.
+                    print(
+                        "Error consultando MediaMTX:",
+                        exc,
+                    )
+
+                # No queremos bombardear MediaMTX con peticiones.
+                await asyncio.sleep(0.25)
+
+        # Llegamos aquí solamente si transcurrieron todos los
+        # segundos definidos en timeout.
+        print(
+            "Timeout esperando que MediaMTX "
+            f"publique '{self.mediamtx_path}'."
+        )
+
+        return False     
+    # =====================================================
+    # INICIAR STREAMING
+    # =====================================================       
+    async def start_stream(self):
+        """
+        Inicia la cadena completa de streaming:
+
+            GoPro
+            ↓
+            UDP / MPEG-TS
+            ↓
+            FFmpeg
+            ↓
+            RTSP
+            ↓
+            MediaMTX
+            ↓
+            WebRTC
+            ↓
+            navegador / React
+
+        El método NO devuelve éxito hasta comprobar que MediaMTX
+        realmente tiene disponible el path "gopro".
+        """
+
+        async with self.lock:
+
+            # ====================================================
+            # 1. VALIDACIONES INICIALES
+            # ====================================================
+
+            if self.gopro is None or not self.gopro.is_open:
+                raise RuntimeError(
+                    "La GoPro no está conectada."
+                )
+
+            if self.recording:
+                raise RuntimeError(
+                    "No se puede iniciar streaming "
+                    "mientras la GoPro está grabando."
+                )
+
+            # Si nuestro backend ya sabe que el streaming está
+            # activo y FFmpeg continúa ejecutándose, no iniciamos
+            # una segunda instancia.
+            ffmpeg_running = (
+                self.ffmpeg_process is not None
+                and self.ffmpeg_process.returncode is None
+            )
+
+            if self.streaming and ffmpeg_running:
+
+                return {
+                    "ok": True,
+                    "message": "El streaming ya está activo.",
+                    "streaming": True,
+                    "udp_port": self.stream_udp_port,
+                    "rtsp_url": self.stream_rtsp_url,
+                }
+
+            # ====================================================
+            # 2. NORMALIZAR ESTADO DE LA GOPRO
+            # ====================================================
+            #
+            # Este es el cambio importante para solucionar el 409.
+            #
+            # La cámara podría seguir considerando Preview = ON
+            # debido a una ejecución anterior.
+            #
+
+            await self._force_preview_off_unlocked()
+
+            # ====================================================
+            # 3. ELIMINAR FFmpeg CONTROLADO POR ESTA INSTANCIA
+            # ====================================================
+
+            await self._terminate_ffmpeg_unlocked()
+
+            # ====================================================
+            # 4. PREPARAR COMANDO FFmpeg
+            # ====================================================
+
+            ffmpeg_command = [
+                "ffmpeg",
+
+                # Evita información innecesaria de versión.
+                "-hide_banner",
+
+                # Solo mostramos warnings y errores.
+                "-loglevel",
+                "warning",
+
+                # Reducimos buffering para disminuir latencia.
+                "-fflags",
+                "nobuffer",
+
+                # ------------------------------------------------
+                # Entrada
+                # ------------------------------------------------
+                #
+                # GoPro enviará MPEG-TS mediante UDP a este puerto.
+                #
+                "-i",
+                (
+                    f"udp://0.0.0.0:{self.stream_udp_port}"
+                    "?overrun_nonfatal=1"
+                    "&fifo_size=50000000"
+                ),
+
+                # Seleccionamos únicamente el primer stream
+                # de video de la GoPro.
+                "-map",
+                "0:v:0",
+
+                # No necesitamos audio.
+                "-an",
+
+                # ------------------------------------------------
+                # Video
+                # ------------------------------------------------
+                #
+                # Ya comprobamos experimentalmente:
+                #
+                #   H.264 High
+                #   1280x720
+                #   29.97 fps
+                #   I/P frames
+                #   SIN B-frames
+                #
+                # Por eso no necesitamos recodificar.
+                #
+                "-c:v",
+                "copy",
+
+                # ------------------------------------------------
+                # Salida hacia MediaMTX
+                # ------------------------------------------------
+
+                "-f",
+                "rtsp",
+
+                "-rtsp_transport",
+                "tcp",
+
+                self.stream_rtsp_url,
+            ]
+
+            # ====================================================
+            # 5. INICIAR FFmpeg
+            # ====================================================
+
+            print("Iniciando FFmpeg...")
+
+            self.ffmpeg_process = (
+                await asyncio.create_subprocess_exec(
+                    *ffmpeg_command,
+
+                    # No necesitamos stdout.
+                    stdout=asyncio.subprocess.DEVNULL,
+
+                    # stderr sí se conserva para poder mostrar
+                    # errores útiles si FFmpeg falla.
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            )
+
+            # Damos tiempo a FFmpeg para abrir UDP :8554.
+            await asyncio.sleep(0.5)
+
+            # ----------------------------------------------------
+            # Comprobar que FFmpeg arrancó correctamente
+            # ----------------------------------------------------
+
+            if self.ffmpeg_process.returncode is not None:
+
+                error_text = ""
+
+                if self.ffmpeg_process.stderr:
+
+                    raw = (
+                        await self.ffmpeg_process.stderr.read()
+                    )
+
+                    error_text = raw.decode(
+                        errors="replace"
+                    )
+
+                self.ffmpeg_process = None
+
+                raise RuntimeError(
+                    "FFmpeg no pudo iniciar.\n"
+                    f"{error_text}"
+                )
+
+            # ====================================================
+            # 6. INICIAR PREVIEW GOPRO
+            # ====================================================
+
+            print(
+                "Iniciando GoPro Preview "
+                f"UDP:{self.stream_udp_port}..."
+            )
+
+            response = (
+                await self.gopro.http_command.set_preview_stream(
+                    mode=constants.Toggle.ENABLE,
+                    port=self.stream_udp_port,
+                )
+            )
+
+            # ====================================================
+            # 7. RECUPERACIÓN ANTE ERROR
+            # ====================================================
+            #
+            # Si el firmware todavía devuelve un error,
+            # hacemos un segundo intento OFF -> ON.
+            #
+            # Esto especialmente protege frente al HTTP 409.
+            #
+
+            if not response.ok:
+
+                print(
+                    "Primer intento de Preview falló:",
+                    response.status,
+                )
+
+                print(
+                    "Reintentando normalización "
+                    "Preview OFF -> ON..."
+                )
+
+                await self._force_preview_off_unlocked()
+
+                response = (
+                    await self.gopro.http_command.set_preview_stream(
+                        mode=constants.Toggle.ENABLE,
+                        port=self.stream_udp_port,
+                    )
+                )
+
+            # Si incluso el segundo intento falla, abortamos.
+            if not response.ok:
+
+                await self._terminate_ffmpeg_unlocked()
+
+                self.streaming = False
+
+                raise RuntimeError(
+                    "No se pudo iniciar Preview GoPro "
+                    "después de la recuperación. "
+                    f"Estado: {response.status}"
+                )
+
+            print(
+                "GoPro Preview iniciado correctamente."
+            )
+
+            # ====================================================
+            # 8. VERIFICAR MediaMTX
+            # ====================================================
+            #
+            # No consideramos que el streaming esté funcionando
+            # simplemente porque FFmpeg siga vivo.
+            #
+            # Esperamos a que MediaMTX confirme:
+            #
+            #     /gopro -> online
+            #
+
+            print(
+                "Esperando confirmación de MediaMTX..."
+            )
+
+            stream_ready = (
+                await self._wait_mediamtx_stream_unlocked(
+                    timeout=10.0
+                )
+            )
+
+            if not stream_ready:
+
+                print(
+                    "MediaMTX no recibió el stream "
+                    "dentro del tiempo esperado."
+                )
+
+                # Intentamos detener Preview para no dejar
+                # la cámara transmitiendo sola.
+                try:
+
+                    await self.gopro.http_command.set_preview_stream(
+                        mode=constants.Toggle.DISABLE
+                    )
+
+                except Exception:
+                    pass
+
+                # Cerramos FFmpeg.
+                await self._terminate_ffmpeg_unlocked()
+
+                self.streaming = False
+
+                raise RuntimeError(
+                    "La GoPro inició Preview, pero MediaMTX "
+                    "no recibió el stream."
+                )
+
+            # ====================================================
+            # 9. STREAM COMPLETAMENTE OPERATIVO
+            # ====================================================
+
+            self.streaming = True
+
+            print(
+                "Streaming completamente operativo."
+            )
+
+            return {
+                "ok": True,
+
+                "message": "Streaming iniciado.",
+
+                "streaming": True,
+
+                "source": {
+                    "transport": "UDP",
+                    "container": "MPEG-TS",
+                    "video": "H.264",
+                    "resolution": "1280x720",
+                    "fps": 29.97,
+                    "udp_port": self.stream_udp_port,
+                },
+
+                "mediamtx": {
+                    "path": self.mediamtx_path,
+                    "rtsp_publish": self.stream_rtsp_url,
+                    "webrtc_path": "/gopro/",
+                    "whep_path": "/gopro/whep",
+                },
+            }
+    # =====================================================
+    # DETENER STREAMING
+    # =====================================================           
+    async def stop_stream(self):
+        async with self.lock:
+            return await self._stop_stream_unlocked()
+
+    # =====================================================
+    # DETENER STREAMING (SIN LOCK)
+    # =====================================================
+    async def _stop_stream_unlocked(self):
+        preview_error = None
+        #
+        # 1. Detener GoPro Preview.
+        #
+        if self.gopro is not None and self.gopro.is_open:
+            try:
+                response = (
+                    await self.gopro.http_command.set_preview_stream(
+                        mode=constants.Toggle.DISABLE
+                    )
+                )
+
+                if not response.ok:
+                    preview_error = str(response.status)
+
+            except Exception as exc:
+                preview_error = str(exc)
+        #
+        # 2. Terminar FFmpeg.
+        #
+        await self._terminate_ffmpeg_unlocked()
+        self.streaming = False
+        return {
+            "ok": preview_error is None,
+            "message": (
+                "Streaming detenido."
+                if preview_error is None
+                else "FFmpeg detenido, pero GoPro devolvió un error."
+            ),
+            "streaming": False,
+            "preview_error": preview_error,
+        }
+
+    # =====================================================
+    # TERMINAR FFMPEG (SIN LOCK)
+    # =====================================================
+    async def _terminate_ffmpeg_unlocked(self):
+        if self.ffmpeg_process is None:
+            return
+
+        process = self.ffmpeg_process
+
+        if process.returncode is None:
+
+            process.terminate()
+
+            try:
+
+                await asyncio.wait_for(
+                    process.wait(),
+                    timeout=3,
+                )
+
+            except asyncio.TimeoutError:
+
+                process.kill()
+                await process.wait()
+
+        self.ffmpeg_process = None
+    
+    #=====================================================
+    # ESTADO DEL STREAMING
+    #=====================================================    
+    async def get_stream_status(self):
+        async with self.lock:
+
+            ffmpeg_running = (
+                self.ffmpeg_process is not None
+                and self.ffmpeg_process.returncode is None
+            )
+
+            return {
+                "streaming": self.streaming,
+                "ffmpeg_running": ffmpeg_running,
+                "udp_port": self.stream_udp_port,
+                "rtsp_publish": self.stream_rtsp_url,
+                "webrtc_path": "/gopro/",
+                "whep_path": "/gopro/whep",
+            }
+            
+    async def _force_preview_off_unlocked(self):
+        """
+        Fuerza el Preview Stream de la GoPro al estado OFF.
+
+        Este método se usa antes de iniciar un nuevo streaming.
+
+        ¿Por qué es necesario?
+
+        La GoPro puede conservar internamente el estado de Preview
+        aunque FastAPI haya sido reiniciado. En ese escenario:
+
+            GoPro       -> Preview ON
+            GoProManager -> streaming = False
+
+        Si enviamos directamente otro ENABLE, la cámara puede
+        responder HTTP 409 Conflict.
+
+        Por eso siempre normalizamos primero la cámara a OFF.
+
+        El sufijo "_unlocked" significa que este método NO adquiere
+        self.lock. Debe ejecutarse desde otro método que ya tenga
+        adquirido el lock.
+        """
+
+        # Si no existe una sesión abierta con la GoPro,
+        # no hay nada que podamos detener.
+        if self.gopro is None or not self.gopro.is_open:
+            return
+
+        try:
+
+            print(
+                "Normalizando GoPro: "
+                "forzando Preview Stream OFF..."
+            )
+
+            response = (
+                await self.gopro.http_command.set_preview_stream(
+                    mode=constants.Toggle.DISABLE
+                )
+            )
+
+            print(
+                "Respuesta Preview OFF:",
+                response.status,
+            )
+
+        except Exception as exc:
+
+            # Para esta operación de normalización no queremos
+            # detener todo el procedimiento por un fallo puntual.
+            #
+            # El ENABLE posterior será el que determine realmente
+            # si la cámara está preparada para transmitir.
+            print(
+                "Advertencia al forzar Preview OFF:",
+                exc,
+            )
+
+        # Dejamos tiempo al firmware de la GoPro para completar
+        # el cambio de estado antes de enviar otro comando.
+        await asyncio.sleep(0.75)
+            

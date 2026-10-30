@@ -1,0 +1,48 @@
+# ============================================================
+# MediaMTX - servicio de distribución de video de la GoPro
+# ============================================================
+#
+# La GoPro NO publica directamente aquí.
+#
+# Flujo:
+#
+# GoPro
+#   -> UDP/MPEG-TS :8554
+#   -> FFmpeg
+#   -> RTSP/TCP
+#   -> MediaMTX :8554
+#   -> WebRTC :8889
+#   -> navegador / React
+#
+# FFmpeg será arrancado y detenido por GoProManager.
+# MediaMTX, en cambio, permanecerá siempre funcionando.
+# ============================================================
+
+services:
+
+  mediamtx:
+
+    # Fijamos la versión que ya hemos probado en la Jetson.
+    # Es preferible a usar solamente ":1", porque evita que
+    # una actualización futura cambie el comportamiento.
+    image: bluenviron/mediamtx:1.21.1
+
+    container_name: mediamtx
+
+    # MediaMTX debe acceder directamente a los puertos de la
+    # Jetson, especialmente RTSP, WebRTC e ICE.
+    network_mode: host
+
+    # Reinicia automáticamente:
+    # - después de reiniciar la Jetson
+    # - si MediaMTX falla
+    #
+    # No se reinicia únicamente si nosotros lo paramos
+    # explícitamente.
+    restart: unless-stopped
+
+    volumes:
+
+      # Archivo de configuración de MediaMTX.
+      # ":ro" = read only.
+      - ./mediamtx.yml:/mediamtx.yml:ro

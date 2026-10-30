@@ -1,0 +1,239 @@
+.streaming-page {
+  display: grid;
+  gap: 24px;
+}
+
+
+.page-heading h2 {
+  margin: 6px 0 6px;
+
+  font-size:
+    clamp(1.8rem, 3vw, 2.6rem);
+}
+
+
+.page-heading p {
+  margin: 0;
+
+  color:
+    var(--text-secondary);
+}
+
+
+.page-heading__eyebrow {
+  color:
+    var(--accent);
+
+  font-size: 0.72rem;
+
+  font-weight: 700;
+
+  letter-spacing: 0.15em;
+}
+
+
+/* ============================================================
+ * Estados
+ * ============================================================
+ */
+
+.status-grid {
+  display: grid;
+
+  grid-template-columns:
+    repeat(5, minmax(0, 1fr));
+
+  gap: 12px;
+}
+
+
+.status-card {
+  min-height: 92px;
+
+  padding: 16px;
+
+  display: flex;
+
+  flex-direction: column;
+
+  justify-content: space-between;
+
+  border:
+    1px solid var(--border);
+
+  border-radius:
+    var(--radius-md);
+
+  background:
+    var(--bg-panel);
+}
+
+
+.status-card__label {
+  color:
+    var(--text-secondary);
+
+  font-size: 0.72rem;
+
+  letter-spacing: 0.1em;
+}
+
+
+.status-card small {
+  color:
+    var(--text-secondary);
+}
+
+
+/* ============================================================
+ * Reproductor
+ * ============================================================
+ */
+
+.stream-player {
+  width: 100%;
+
+  aspect-ratio: 16 / 9;
+
+  overflow: hidden;
+
+  border:
+    1px solid var(--border);
+
+  border-radius:
+    var(--radius-lg);
+
+  background: #000;
+}
+
+
+.stream-player iframe {
+  width: 100%;
+  height: 100%;
+
+  display: block;
+
+  border: 0;
+}
+
+
+.stream-player--offline {
+  display: grid;
+
+  place-items: center;
+
+  text-align: center;
+
+  color:
+    var(--text-secondary);
+}
+
+
+.stream-player--offline strong {
+  display: block;
+
+  margin-bottom: 8px;
+
+  color:
+    var(--text-primary);
+
+  font-size: 1.25rem;
+}
+
+
+.stream-player--offline p {
+  margin: 0;
+}
+
+
+/* ============================================================
+ * Controles
+ * ============================================================
+ */
+
+.stream-controls {
+  display: flex;
+
+  flex-wrap: wrap;
+
+  gap: 12px;
+}
+
+
+/* ============================================================
+ * Información técnica
+ * ============================================================
+ */
+
+.stream-details {
+  display: grid;
+
+  grid-template-columns:
+    repeat(4, minmax(0, 1fr));
+
+  gap: 12px;
+}
+
+
+.stream-details > div {
+  padding: 16px;
+
+  display: flex;
+
+  flex-direction: column;
+
+  gap: 6px;
+
+  border-top:
+    1px solid var(--border);
+}
+
+
+.stream-details span {
+  color:
+    var(--text-secondary);
+
+  font-size: 0.7rem;
+
+  letter-spacing: 0.1em;
+}
+
+
+.stream-details strong {
+  font-size: 0.95rem;
+}
+
+
+/* ============================================================
+ * Responsive
+ * ============================================================
+ */
+
+@media (max-width: 900px) {
+  .status-grid {
+    grid-template-columns:
+      repeat(2, minmax(0, 1fr));
+  }
+
+  .stream-details {
+    grid-template-columns:
+      repeat(2, minmax(0, 1fr));
+  }
+}
+
+
+@media (max-width: 560px) {
+  .status-grid,
+  .stream-details {
+    grid-template-columns:
+      1fr;
+  }
+
+  .stream-controls {
+    flex-direction: column;
+  }
+
+  .stream-controls .button {
+    width: 100%;
+  }
+}

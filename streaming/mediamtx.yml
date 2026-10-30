@@ -1,0 +1,53 @@
+# ============================================================
+# Configuración MediaMTX
+# ============================================================
+
+# Nivel de detalle mostrado en los logs.
+logLevel: info
+
+
+# ------------------------------------------------------------
+# Control API
+# ------------------------------------------------------------
+#
+# FastAPI consulta esta API para comprobar que el stream
+# realmente llegó a MediaMTX.
+#
+# Solo escuchamos en localhost para que esta API administrativa
+# no quede expuesta a otros equipos de la red.
+#
+api: yes
+apiAddress: 127.0.0.1:9997
+
+
+# ------------------------------------------------------------
+# WebRTC
+# ------------------------------------------------------------
+
+webrtc: true
+
+# Página HTTP/WebRTC utilizada actualmente por el navegador.
+webrtcAddress: :8889
+
+# Puerto utilizado por ICE para transportar WebRTC.
+webrtcLocalUDPAddress: :8189
+
+
+# ------------------------------------------------------------
+# Streams disponibles
+# ------------------------------------------------------------
+
+paths:
+
+  gopro:
+
+    # "publisher" significa:
+    #
+    # MediaMTX no intenta obtener el video desde la GoPro.
+    # Espera que otro programa publique el stream.
+    #
+    # En nuestro caso ese programa es FFmpeg:
+    #
+    # ffmpeg -> rtsp://127.0.0.1:8554/gopro
+    #
+    source: publisher
