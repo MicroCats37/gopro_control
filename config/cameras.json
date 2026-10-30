@@ -1,12 +1,42 @@
 {
   "cam1": {
+    "enabled": true,
+    "model": "HERO10 Black",
+    "driver": "open_gopro",
     "serial": "678504",
     "full_serial": "C3461324678504",
-    "role": "stream_record"
+    "firmware": "01.62",
+    "role": "stream_record",
+    "stream": {
+      "udp_port": 8554,
+      "mediamtx_path": "gopro_cam1"
+    }
   },
   "cam2": {
+    "enabled": true,
+    "model": "HERO10 Black",
+    "driver": "open_gopro",
     "serial": "035100",
     "full_serial": "C3461325035100",
-    "role": "record"
+    "firmware": "01.62",
+    "role": "stream_record",
+    "stream": {
+      "udp_port": 8555,
+      "mediamtx_path": "gopro_cam2"
+    }
+  },
+  "cam3": {
+    "enabled": false,
+    "model": "GoPro MAX",
+    "driver": "open_gopro",
+    "serial": null,
+    "full_serial": null,
+    "firmware": null,
+    "role": "future",
+    "stream": {
+      "udp_port": 8556,
+      "mediamtx_path": "gopro_cam3"
+    },
+    "notes": "Reservada para la GoPro MAX. Mantener deshabilitada hasta validar control USB/Open GoPro."
   }
 }
