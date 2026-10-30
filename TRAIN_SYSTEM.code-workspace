@@ -1,0 +1,31 @@
+{
+  "folders": [
+    {"name": "System", "path": "."}
+  ],
+  "settings": {
+    "git.openRepositoryInParentFolders": "always",
+    "files.exclude": {
+      "**/__pycache__": true,
+      "**/.pytest_cache": true,
+      "**/.venv": true,
+      "Accept:": true,
+      "GET": true,
+      "Host:": true,
+      "User-Agent:": true,
+      "app.py": true,
+      "app_multi.py": true,
+      "main.py": true,
+      "gopro_manager.py": true,
+      "multi_gopro_manager.py": true,
+      "test_gopro.py": true,
+      "test_record_direct.py": true,
+      "test_single_camera_record.py": true,
+      "test_multi_control.py": true,
+      "test_multi_gopro.py": true,
+      "test_stream.py": true,
+      "preview_test.ts": true
+    },
+    "python.analysis.extraPaths": ["."],
+    "python.terminal.activateEnvironment": true
+  }
+}
