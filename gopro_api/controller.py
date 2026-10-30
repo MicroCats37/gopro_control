@@ -156,6 +156,7 @@ class CameraController(GoProManager):
 
             state = response.data or {}
             battery_bars = state.get(StatusId.INTERNAL_BATTERY_BARS)
+            battery_bars_name = getattr(battery_bars, "name", None)
 
             return {
                 "camera_id": self.camera_id,
@@ -165,6 +166,7 @@ class CameraController(GoProManager):
                 "battery_present": bool(state.get(StatusId.BATTERY_PRESENT, False)),
                 "battery_percent": state.get(StatusId.INTERNAL_BATTERY_PERCENTAGE),
                 "battery_bars": self._format_value(battery_bars),
+                "charging": battery_bars_name == "CHARGING",
                 "overheating": bool(state.get(StatusId.OVERHEATING, False)),
                 "recording": bool(state.get(StatusId.ENCODING, False)),
                 "ready": bool(state.get(StatusId.READY, False)),
