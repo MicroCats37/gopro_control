@@ -1,21 +1,22 @@
 # ============================================================
-# MediaMTX - Multi-GoPro
+# MediaMTX - AGX Orin central streaming server
 # ============================================================
 
 logLevel: info
 
-# API administrativa usada por FastAPI para validar que cada path
-# realmente quedó ONLINE después de iniciar el streaming.
+# La NX necesita consultar esta API para confirmar que el path publicado
+# quedó ONLINE. En campo esta interfaz debe quedar accesible únicamente
+# desde la red Ethernet privada AGX <-> NX.
 api: yes
-apiAddress: 127.0.0.1:9997
+apiAddress: :9997
 
-# WebRTC para consumo desde navegador/frontend.
+# WebRTC para consumo desde navegador/frontend servido por la AGX.
 webrtc: true
 webrtcAddress: :8889
 webrtcLocalUDPAddress: :8189
 
-# Cada GoPro publica en un path independiente. FFmpeg recibe el
-# MPEG-TS UDP de cada cámara y lo publica por RTSP a uno de estos paths.
+# La NX publica por RTSP hacia estos paths. Cada cámara conserva un path
+# independiente para que AGX pueda seleccionar frontend/IA por camera_id.
 paths:
   gopro_cam1:
     source: publisher
