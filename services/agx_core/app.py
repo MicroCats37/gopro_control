@@ -12,9 +12,12 @@ from services.agx_core.nx_client import NXGatewayClient
 from services.telemetry.api import (
     frames_path_for,
     get_frame_telemetry,
+    get_time_alignment,
+    gnss_alignment_drift,
+    load_telemetry_rows,
     telemetry_path_for,
 )
-from services.telemetry.extract import FfmpegError
+from services.telemetry.extract import FfmpegError, probe_container
 from services.telemetry.gpmf import GpmfError
 from services.telemetry.pipeline import process_video
 
@@ -255,6 +258,60 @@ def _media_file(camera_id: str, filename: str) -> Path:
     return media_root() / camera_id / filename
 
 
+def _video_metadata(video_path: Path) -> dict:
+    """Metadatos de video leidos con ffprobe (no dependen de GoPro)."""
+    if not video_path.is_file():
+        return {}
+    try:
+        container = probe_container(video_path)
+    except (FfmpegError, OSError, ValueError):
+        return {}
+    streams = container.get("streams", []) or []
+    video_stream = next(
+        (s for s in streams if s.get("codec_type") == "video"),
+        {},
+    )
+    fmt = container.get("format", {}) or {}
+
+    def _float(value):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _rate(value):
+        if not value or "/" not in str(value):
+            return _float(value)
+        num, den = str(value).split("/", 1)
+        try:
+            numerator, denominator = float(num), float(den)
+        except ValueError:
+            return None
+        return numerator / denominator if denominator else None
+
+    def _int(value):
+        try:
+            return int(str(value).strip())
+        except (TypeError, ValueError):
+            return None
+
+    return {
+        "duration_s": _float(fmt.get("duration")),
+        "width": video_stream.get("width"),
+        "height": video_stream.get("height"),
+        "codec": video_stream.get("codec_name"),
+        "codec_tag_string": video_stream.get("codec_tag_string"),
+        "avg_frame_rate": _rate(video_stream.get("avg_frame_rate")),
+        "r_frame_rate": _rate(video_stream.get("r_frame_rate")),
+        "time_base": video_stream.get("time_base"),
+        "nb_frames": _int(video_stream.get("nb_frames")),
+        "start_time": _float(video_stream.get("start_time")),
+        "pix_fmt": video_stream.get("pix_fmt"),
+        "nb_streams": fmt.get("nb_streams"),
+        "container_format": fmt.get("format_name"),
+    }
+
+
 @app.post("/api/v1/media/{camera_id}/{filename}/telemetry/process")
 async def process_media_telemetry(camera_id: str, filename: str):
     """Extrae el GPMF del MP4 y genera los sidecars de telemetría.
@@ -315,6 +372,8 @@ async def media_telemetry_status(camera_id: str, filename: str):
     else:
         frames["frame_count"] = None
 
+    alignment = get_time_alignment(video_path)
+
     return {
         "ok": True,
         "camera_id": camera_id,
@@ -322,6 +381,39 @@ async def media_telemetry_status(camera_id: str, filename: str):
         "media_exists": video_path.is_file(),
         "frames": frames,
         "telemetry": _describe(telemetry_path),
+        "time_alignment": alignment,
+        "video_metadata": _video_metadata(video_path),
+    }
+
+
+@app.get("/api/v1/media/{camera_id}/{filename}/time-alignment")
+async def media_time_alignment(camera_id: str, filename: str):
+    """Alineacion temporal del media: video <-> GPMF <-> UTC (GNSS)."""
+    video_path = _media_file(camera_id, filename)
+    frames_path = frames_path_for(video_path)
+    telemetry_path = telemetry_path_for(video_path)
+
+    alignment = get_time_alignment(video_path)
+
+    rows: list[dict] = []
+    if telemetry_path.is_file():
+        try:
+            rows = await asyncio.to_thread(load_telemetry_rows, telemetry_path)
+        except (OSError, ValueError):
+            rows = []
+    drift = gnss_alignment_drift(
+        rows,
+        alignment.get("video_start_utc_ns") if alignment else None,
+    )
+
+    return {
+        "ok": True,
+        "camera_id": camera_id,
+        "filename": filename,
+        "media_exists": video_path.is_file(),
+        "time_alignment": alignment,
+        "video_metadata": _video_metadata(video_path),
+        "gnss_drift": drift,
     }
 
 

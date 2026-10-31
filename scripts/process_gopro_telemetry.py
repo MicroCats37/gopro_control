@@ -47,6 +47,8 @@ def _format(value: object, digits: int = 3) -> str:
 def _print_human(outcome) -> None:
     stats = outcome.result.stats
     meta = outcome.result.metadata
+    alignment = meta.get("time_alignment") or {}
+    video = meta.get("video_metadata") or {}
     print(f"video            : {outcome.video_path}")
     print(f"frames           : {stats['total_frames']}")
     print(f"fps              : {_format(stats['video_fps'])}")
@@ -65,7 +67,23 @@ def _print_human(outcome) -> None:
     print(f"gap gps mediana (ms)    : {_format(stats['median_gps_gap_ms'])}")
     print(f"umbral directo (ms)      : "
           f"{_format((stats['gps_direct_threshold_s'] or 0) * 1000)}")
-    print(f"creacion                : {meta.get('creation_time')}")
+    print("-- alineacion temporal --")
+    print(f"creacion (camara)  : {meta.get('creation_time')}")
+    print(f"utc frame 0        : {alignment.get('video_start_utc')}")
+    print(f"origen utc         : {alignment.get('time_origin_method')} "
+          f"({alignment.get('time_origin_confidence')})")
+    print(f"zona horaria       : {alignment.get('inferred_camera_timezone')}")
+    print(f"utc offset (s)     : {_format(alignment.get('utc_offset_applied_s'), 3)}")
+    print(f"residual reloj (s) : {_format(alignment.get('clock_residual_s'), 3)}")
+    print(f"gpmf->video (ms)   : "
+          f"{_format(alignment.get('gpmf_to_video_offset_ms'), 3)}")
+    print(f"anchors gnss       : {alignment.get('gpsu_anchor_count')}")
+    print("-- metadatos de video --")
+    print(f"codec / size       : {video.get('codec')} "
+          f"{video.get('width')}x{video.get('height')}")
+    print(f"avg_frame_rate     : {_format(video.get('avg_frame_rate'), 3)}")
+    print(f"time_base          : {video.get('time_base')}")
+    print(f"nb_frames          : {video.get('nb_frames')}")
     print(f"frames jsonl      : {outcome.frames_path}")
     print(f"telemetry jsonl   : {outcome.telemetry_path}")
 

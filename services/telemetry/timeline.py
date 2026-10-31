@@ -52,6 +52,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from services.telemetry.alignment import (
+    GnssAnchor,
+    GpmfStreamOffset,
+    TimeAlignment,
+    build_time_alignment,
+    derive_stream_offsets,
+    derive_time_origin,
+    parse_gpsu,
+)
 from services.telemetry.extract import (
     extract_gpmf_track,
     probe_container,
@@ -107,6 +116,8 @@ class GpsSample:
     camera_utc: str | None = None
     chunk_index: int = -1
     sample_index: int = -1
+    data_key: str | None = None
+    video_time_s: float | None = None
 
     def quality(self) -> dict[str, Any]:
         """Calidad del fix tal cual la publica GoPro.
@@ -134,6 +145,8 @@ class MotionSample:
     kind: str = "accel"
     chunk_index: int = -1
     sample_index: int = -1
+    data_key: str | None = None
+    video_time_s: float | None = None
 
 
 @dataclass
@@ -150,6 +163,7 @@ class FrameTelemetry:
     position_context: dict[str, Any] = field(default_factory=dict)
     accel: dict[str, Any] = field(default_factory=dict)
     gyro: dict[str, Any] = field(default_factory=dict)
+    time_alignment: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -159,11 +173,13 @@ class FrameTelemetry:
             "dts_time_s": self.dts_time_s,
             "duration_s": self.duration_s,
             "utc_ns": self.utc_ns,
+            "utc_iso": _iso_from_ns(self.utc_ns),
             "utc_timestamp": _iso_from_ns(self.utc_ns),
             "position": self.position,
             "position_context": self.position_context,
             "accel": self.accel,
             "gyro": self.gyro,
+            "time_alignment": self.time_alignment,
         }
 
 
@@ -218,6 +234,20 @@ def _float(value: Any) -> float | None:
         return None
 
 
+def _int_or_none(value: Any) -> int | None:
+    """Convierte un valor de ffprobe a entero (``nb_frames`` llega como str)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def _rate(text: str | None) -> float | None:
     """Convierte ``"120000/1001"`` en 119.88."""
     if not text:
@@ -232,6 +262,32 @@ def _rate(text: str | None) -> float | None:
             return None
         return numerator / denominator
     return _float(text)
+
+
+def _time_base_ratio(text: str | None) -> tuple[int, int] | None:
+    """Convierte ``"1/120000"`` en la pareja ``(numerador, denominador)``."""
+    if not text or "/" not in text:
+        return None
+    num, den = text.split("/", 1)
+    try:
+        numerator, denominator = int(num), int(den)
+    except ValueError:
+        return None
+    if denominator == 0:
+        return None
+    return numerator, denominator
+
+
+def _exact_pts_time(pts: Any, time_base: tuple[int, int] | None) -> float | None:
+    """Instante exacto del frame a partir del PTS y el ``time_base``.
+
+    ``ffprobe`` imprime ``pts_time`` con 6 decimales, lo que introduce hasta
+    0.5 us de error por frame. Para el UTC se usa el PTS exacto.
+    """
+    if pts is None or time_base is None:
+        return None
+    numerator, denominator = time_base
+    return (float(pts) * numerator) / denominator
 
 
 # ---------------------------------------------------------------------------
@@ -355,6 +411,7 @@ def build_gps_samples(
                         camera_utc=camera_utc if isinstance(camera_utc, str) else None,
                         chunk_index=chunk_index,
                         sample_index=index,
+                        data_key=data_key or None,
                     )
                 )
     samples.sort(key=lambda item: item.timestamp_s)
@@ -393,6 +450,7 @@ def build_motion_samples(
                         kind=kind,
                         chunk_index=chunk_index,
                         sample_index=index,
+                        data_key=data_key or None,
                     )
                 )
     samples.sort(key=lambda item: item.timestamp_s)
@@ -414,6 +472,23 @@ def _bracket(
     previous = right - 1 if right > 0 else None
     following = right if right < len(times) else None
     return previous, following
+
+
+def _sample_times(samples: Sequence[Any]) -> list[float]:
+    """Instantes de video de los samples (con fallback al reloj GPMF).
+
+    ``video_time_s`` es el instante en el reloj del contenedor; si no esta
+    disponible se usa ``timestamp_s`` (reloj GPMF), que es lo que tenian los
+    samples antes de la alineacion temporal.
+    """
+    return [
+        float(
+            sample.video_time_s
+            if getattr(sample, "video_time_s", None) is not None
+            else sample.timestamp_s
+        )
+        for sample in samples
+    ]
 
 
 def associate_position(
@@ -443,20 +518,28 @@ def associate_position(
     if not samples:
         return empty_position, empty_context
 
-    times = [sample.timestamp_s for sample in samples]
+    times = _sample_times(samples)
     previous_index, next_index = _bracket(times, frame_time)
 
     previous = samples[previous_index] if previous_index is not None else None
     following = samples[next_index] if next_index is not None else None
 
     context = {
-        "previous_timestamp": previous.timestamp_s if previous else None,
-        "next_timestamp": following.timestamp_s if following else None,
+        "previous_timestamp": (
+            times[previous_index] if previous_index is not None else None
+        ),
+        "next_timestamp": (
+            times[next_index] if next_index is not None else None
+        ),
         "delta_previous_ms": (
-            (frame_time - previous.timestamp_s) * 1000.0 if previous else None
+            (frame_time - times[previous_index]) * 1000.0
+            if previous_index is not None
+            else None
         ),
         "delta_next_ms": (
-            (following.timestamp_s - frame_time) * 1000.0 if following else None
+            (times[next_index] - frame_time) * 1000.0
+            if next_index is not None
+            else None
         ),
     }
 
@@ -519,7 +602,7 @@ def associate_motion(
             "sample_timestamps_s": [],
         }
 
-    times = [sample.timestamp_s for sample in samples]
+    times = _sample_times(samples)
     previous_index, next_index = _bracket(times, frame_time)
     previous = samples[previous_index] if previous_index is not None else None
     following = samples[next_index] if next_index is not None else None
@@ -542,20 +625,21 @@ def associate_motion(
         ratio = 0.0 if span <= 0 else (frame_time - previous.timestamp_s) / span
         ratio = min(max(ratio, 0.0), 1.0)
 
+    nearest_index = previous_index if previous is not None else next_index
     if previous is None:
         x, y, z = nearest.x, nearest.y, nearest.z
         method = "nearest"
-        used = [nearest.timestamp_s]
+        used = [times[nearest_index]] if nearest_index is not None else []
     elif following is None:
         x, y, z = previous.x, previous.y, previous.z
         method = "nearest"
-        used = [previous.timestamp_s]
+        used = [times[previous_index]] if previous_index is not None else []
     else:
         x = previous.x + ratio * (following.x - previous.x)
         y = previous.y + ratio * (following.y - previous.y)
         z = previous.z + ratio * (following.z - previous.z)
         method = "interpolated"
-        used = [previous.timestamp_s, following.timestamp_s]
+        used = [times[previous_index], times[next_index]]
 
     return {
         "x": x,
@@ -600,26 +684,118 @@ def _clock_skew_ms(
 
 def _parse_camera_utc(text: str | None) -> float | None:
     """Convierte el ``GPSU`` de GoPro (YYMMDDHHMMSS.mmm) a epoch en segundos."""
-    if not text:
-        return None
-    digits = text.replace(".", "")
-    if len(digits) < 13 or not digits.isdigit():
-        return None
-    year = 2000 + int(digits[0:2])
-    month = int(digits[2:4])
-    day = int(digits[4:6])
-    hour = int(digits[6:8])
-    minute = int(digits[8:10])
-    second = int(digits[10:12])
-    millis = int(digits[12:15])
-    try:
-        moment = datetime(
-            year, month, day, hour, minute, second, millis * 1000,
-            tzinfo=timezone.utc,
-        )
-    except ValueError:
-        return None
-    return moment.timestamp()
+    return parse_gpsu(text)
+
+
+def _gnss_anchors(devices: Sequence[GpmfDevice]) -> list[GnssAnchor]:
+    """Anchors GNSS de cada bloque GPMF que publica ``GPSU``.
+
+    Cada anchor lleva la hora UTC del fix (``GPSU``) y el instante, en el
+    reloj GPMF, del sample al que se refiere (el ``STMP`` del stream).
+    """
+    anchors: list[GnssAnchor] = []
+    for chunk_index, device in enumerate(devices):
+        for stream in device.streams:
+            if stream.data_key not in _GPS_KEYS:
+                continue
+            raw = stream.metadata.get("GPSU")
+            text = raw if isinstance(raw, str) else None
+            anchors.append(
+                GnssAnchor(
+                    gpsu=text or "",
+                    epoch_s=parse_gpsu(text),
+                    gpmf_time_s=(
+                        stream.stmp_us / 1e6
+                        if stream.stmp_us is not None
+                        else 0.0
+                    ),
+                    chunk_index=chunk_index,
+                )
+            )
+    return anchors
+
+
+def _first_gpmf_sample_s(anchors: Sequence[GnssAnchor]) -> float | None:
+    """Instante GPMF del primer sample GNSS del fichero."""
+    times = [anchor.gpmf_time_s for anchor in anchors]
+    return min(times) if times else None
+
+
+def _offset_seconds(
+    offsets: dict[str, GpmfStreamOffset],
+    data_key: str,
+) -> float:
+    """Offset GPMF -> video (s) de una clave de datos (0 si no existe)."""
+    offset = offsets.get(data_key)
+    return offset.offset_ns / 1e9 if offset is not None else 0.0
+
+
+def _apply_video_times(
+    samples: Sequence[Any],
+    alignment: TimeAlignment,
+    data_key: str,
+) -> None:
+    """Anade a cada sample su instante en el reloj de video.
+
+    Cada stream GPMF puede tener su propio offset (el GPS viene cuantizado
+    a epochs GNSS y la IMU a su propio reloj de camara), asi que el offset
+    se aplica por clave de datos.
+    """
+    offset_s = alignment.gpmf_to_video_offset_by_stream_ns.get(
+        data_key,
+        alignment.gpmf_to_video_offset_ns,
+    ) / 1e9
+    for sample in samples:
+        sample.video_time_s = sample.timestamp_s + offset_s
+
+
+def _frame_alignment_block(alignment: TimeAlignment) -> dict[str, Any]:
+    """Bloque ``time_alignment`` que se escribe en cada frame.
+
+    Es autocontenido: cualquier frame lleva consigo el modelo de alineacion
+    que lo produjo, para que la capa de fusion no dependa de releer el MP4.
+    """
+    return {
+        "method": alignment.method,
+        "confidence": alignment.confidence,
+        "gpmf_to_video_offset_ms": alignment.gpmf_to_video_offset_ms,
+        "utc_offset_applied_s": alignment.utc_offset_applied_ns / 1e9,
+        "video_start_utc_ns": alignment.video_start_utc_ns,
+        "time_origin_method": alignment.time_origin_method,
+        "time_origin_confidence": alignment.time_origin_confidence,
+        "inferred_camera_timezone": alignment.inferred_camera_timezone,
+        "clock_residual_s": (
+            alignment.clock_residual_ns / 1e9
+            if alignment.clock_residual_ns is not None
+            else None
+        ),
+        "gpmf_to_video_offset_by_stream_ns": dict(
+            alignment.gpmf_to_video_offset_by_stream_ns
+        ),
+    }
+
+
+def _video_metadata(
+    container: dict[str, Any],
+    video_stream: dict[str, Any],
+) -> dict[str, Any]:
+    """Metadatos de video leidos con ffprobe (sin depender de GoPro)."""
+    fmt = container.get("format", {}) or {}
+    return {
+        "duration_s": _float(fmt.get("duration")),
+        "width": video_stream.get("width"),
+        "height": video_stream.get("height"),
+        "codec": video_stream.get("codec_name"),
+        "codec_tag_string": video_stream.get("codec_tag_string"),
+        "avg_frame_rate": _rate(video_stream.get("avg_frame_rate")),
+        "r_frame_rate": _rate(video_stream.get("r_frame_rate")),
+        "time_base": video_stream.get("time_base"),
+        "nb_frames": _int_or_none(video_stream.get("nb_frames")),
+        "start_time": _float(video_stream.get("start_time")),
+        "pix_fmt": video_stream.get("pix_fmt"),
+        "nb_streams": fmt.get("nb_streams"),
+        "container_format": fmt.get("format_name"),
+    }
 
 
 def _gnss_offset_s(
@@ -722,6 +898,26 @@ def build_timeline(
             len(devices), chunk_pts, chunk_durations
         )
 
+        # Alineacion temporal: offset GPMF -> video y origen UTC (GNSS).
+        stream_offsets = derive_stream_offsets(devices, chunk_pts)
+        gnss_anchors = _gnss_anchors(devices)
+        gps_offset_s = _offset_seconds(stream_offsets, "GPS5")
+        creation_ns = _parse_creation_time(
+            container.get("format", {}).get("tags", {}).get("creation_time")
+        )
+        origin = derive_time_origin(
+            gnss_anchors,
+            creation_ns,
+            gpmf_to_video_offset_s=gps_offset_s,
+        )
+        video_metadata = _video_metadata(container, video_stream)
+        alignment = build_time_alignment(
+            origin,
+            stream_offsets,
+            video_metadata=video_metadata,
+            gpmf_first_sample_s=_first_gpmf_sample_s(gnss_anchors),
+        )
+
         gps_samples = build_gps_samples(devices, chunk_times)
         accel_samples = build_motion_samples(
             devices, chunk_times, _ACCEL_KEYS, "accel"
@@ -729,13 +925,15 @@ def build_timeline(
         gyro_samples = build_motion_samples(
             devices, chunk_times, _GYRO_KEYS, "gyro"
         )
+        _apply_video_times(gps_samples, alignment, "GPS5")
+        _apply_video_times(accel_samples, alignment, "ACCL")
+        _apply_video_times(gyro_samples, alignment, "GYRO")
     finally:
         if temporary is not None and not keep_gpmf:
             temporary.unlink(missing_ok=True)
 
-    creation_ns = _parse_creation_time(
-        container.get("format", {}).get("tags", {}).get("creation_time")
-    )
+    frame_alignment = _frame_alignment_block(alignment)
+    video_time_base = _time_base_ratio(video_stream.get("time_base"))
 
     frames: list[FrameTelemetry] = []
     for index, packet in enumerate(packets):
@@ -746,6 +944,11 @@ def build_timeline(
         dts_time = _float(packet.get("dts_time"))
         duration = _float(packet.get("duration_time"))
 
+        # Instante exacto del frame (el PTS con su time_base); el UTC se
+        # calcula con el, no con el pts_time impreso por ffprobe.
+        exact_time = _exact_pts_time(pts, video_time_base)
+        utc_time = exact_time if exact_time is not None else pts_time
+
         position, context = associate_position(
             gps_samples, pts_time, gps_direct_threshold_s
         )
@@ -754,11 +957,7 @@ def build_timeline(
         )
         gyro = associate_motion(gyro_samples, pts_time, GyroSource.GOPRO_GPMF.value)
 
-        utc_ns = (
-            creation_ns + int(round(pts_time * 1e9))
-            if creation_ns is not None
-            else None
-        )
+        utc_ns = alignment.frame_pts_to_utc_ns(utc_time)
 
         frames.append(
             FrameTelemetry(
@@ -772,6 +971,7 @@ def build_timeline(
                 position_context=context,
                 accel=accel,
                 gyro=gyro,
+                time_alignment=frame_alignment,
             )
         )
 
@@ -790,9 +990,12 @@ def build_timeline(
         "nb_frames": video_stream.get("nb_frames"),
         "gps_direct_threshold_s": gps_direct_threshold_s,
         "utc_method": (
-            "creation_time del contenedor + pts_time; se asume que "
-            "creation_time es el instante UTC del frame 0 (PTS 0)"
+            "UTC del frame 0 anclado en el reloj GNSS (GPMF GPSU) menos el "
+            "offset GPMF->video; creation_time del contenedor se usa solo "
+            "para detectar la zona horaria de la camara"
         ),
+        "video_metadata": video_metadata,
+        "time_alignment": alignment.to_dict(),
         "gpmf_chunks": len(devices),
         "gpmf_keys": sorted(
             {
@@ -908,24 +1111,41 @@ def write_frames_jsonl(path: str | Path, frames: Iterable[FrameTelemetry]) -> Pa
 
 
 def write_telemetry_jsonl(path: str | Path, result: TelemetryResult) -> Path:
-    """Escribe un JSON por sample original (GPS, ACCL o GYRO)."""
+    """Escribe un JSON por sample original (GPS, ACCL o GYRO).
+
+    Cada fila conserva el instante GPMF original (``sensor_time_s`` /
+    ``timestamp_s``), anade su instante en el reloj de video
+    (``video_time_s``) y el UTC derivado del anchor GNSS (``utc_ns``).
+    """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    creation_ns = _parse_creation_time(result.metadata.get("creation_time"))
+    alignment_payload = result.metadata.get("time_alignment") or {}
+    video_start_utc_ns = alignment_payload.get("video_start_utc_ns")
+    offsets = alignment_payload.get("gpmf_to_video_offset_by_stream_ns") or {}
+    default_offset_ns = alignment_payload.get("gpmf_to_video_offset_ns") or 0
 
-    def utc_of(timestamp_s: float) -> int | None:
-        if creation_ns is None:
+    def video_time_of(timestamp_s: float, data_key: str | None) -> float:
+        offset_ns = offsets.get(data_key, default_offset_ns)
+        return timestamp_s + offset_ns / 1e9
+
+    def utc_of(video_time_s: float) -> int | None:
+        if video_start_utc_ns is None:
             return None
-        return creation_ns + int(round(timestamp_s * 1e9))
+        return video_start_utc_ns + int(round(video_time_s * 1e9))
 
     rows: list[dict[str, Any]] = []
     for sample in result.gps_samples:
+        video_time_s = video_time_of(sample.timestamp_s, sample.data_key)
         rows.append(
             {
                 "timestamp_s": sample.timestamp_s,
-                "utc_ns": utc_of(sample.timestamp_s),
+                "sensor_time_s": sample.timestamp_s,
+                "video_time_s": video_time_s,
+                "utc_ns": utc_of(video_time_s),
+                "utc_iso": _iso_from_ns(utc_of(video_time_s)),
                 "source": PositionSource.GOPRO_GPS.value,
                 "kind": "gps",
+                "data_key": sample.data_key,
                 "gps": {
                     "lat": sample.lat,
                     "lon": sample.lon,
@@ -947,12 +1167,17 @@ def write_telemetry_jsonl(path: str | Path, result: TelemetryResult) -> Path:
     ):
         for motion in motion_samples:
             values = {"x": motion.x, "y": motion.y, "z": motion.z}
+            video_time_s = video_time_of(motion.timestamp_s, motion.data_key)
             rows.append(
                 {
                     "timestamp_s": motion.timestamp_s,
-                    "utc_ns": utc_of(motion.timestamp_s),
+                    "sensor_time_s": motion.timestamp_s,
+                    "video_time_s": video_time_s,
+                    "utc_ns": utc_of(video_time_s),
+                    "utc_iso": _iso_from_ns(utc_of(video_time_s)),
                     "source": source,
                     "kind": kind,
+                    "data_key": motion.data_key,
                     "gps": None,
                     "accel": values if kind == "accel" else None,
                     "gyro": values if kind == "gyro" else None,

@@ -35,10 +35,23 @@ El orden de preferencia para la posición es:
 La doble integración de la IMU DERIVA: el error crece con el cubo del tiempo
 y no es recuperable. Por eso la posición inercial solo se usa como valor
 intermedio y SIEMPRE se corrige contra GNSS cuando hay fix disponible.
+
+Contrato de timestamps de fuentes externas
+------------------------------------------
+
+``SensorSampleTiming`` fija los campos que **deberá** traer cualquier
+muestra que llegue de la Raspberry (ZED-F9R, NEO-M8P, ICM-20948) cuando se
+implemente la fusión. Hoy no hay ninguna lectura de sensor externo: esto es
+solo el contrato, no una implementación.
+
+El motivo es que la AGX fusiona **por UTC**, nunca por índice de sample:
+el vídeo de GoPro, el GPMF y la Raspberry son fuentes con tasas y desfases
+distintos, así que la única clave de unión es el instante absoluto.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import Enum
 
 __all__ = [
@@ -46,6 +59,8 @@ __all__ = [
     "GyroSource",
     "PositionMethod",
     "PositionSource",
+    "REQUIRED_SENSOR_SAMPLE_FIELDS",
+    "SensorSampleTiming",
 ]
 
 
@@ -80,3 +95,34 @@ class GyroSource(str, Enum):
 
     GOPRO_GPMF = "gopro_gpmf"
     ICM20948 = "icm20948"
+
+
+#: Campos obligatorios de una muestra de sensor externa (Raspberry).
+REQUIRED_SENSOR_SAMPLE_FIELDS = ("utc_ns", "monotonic_ns", "source_timestamp")
+
+
+@dataclass(frozen=True)
+class SensorSampleTiming:
+    """Timestamps obligatorios de una muestra de sensor externa.
+
+    ``utc_ns``
+        Instante absoluto en UTC (ns desde epoch). Es la clave de fusión:
+        una muestra se asocia al frame cuyo ``utc_ns`` cae en su ventana de
+        tolerancia, **nunca** por índice de sample.
+    ``monotonic_ns``
+        Reloj monotónico del emisor (ns). Permite detectar Lost Events del
+        reloj del emisor, que el UTC no revela porque NTP puede moverlo.
+    ``source_timestamp``
+        Marca temporal original del sensor, tal cual la publica el
+        dispositivo. Documenta el origen y el retardo de la muestra.
+    """
+
+    utc_ns: int
+    monotonic_ns: int
+    source_timestamp: float | str
+
+    @property
+    def is_usable(self) -> bool:
+        """Una muestra sin UTC no se puede fusionar con el vídeo."""
+        return self.utc_ns is not None and self.utc_ns > 0
+

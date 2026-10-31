@@ -340,6 +340,62 @@ Ejemplo conceptual:
 }
 ```
 
+## 9.1 Línea temporal del vídeo GoPro (ya implementada en la AGX)
+
+El vídeo de GoPro lleva su propia línea temporal y hay que alinearla con el
+UTC **antes** de fusionar nada. Los relojes que conviven en el MP4:
+
+| reloj | fuente | referencia |
+| --- | --- | --- |
+| video | `PTS` del contenedor | primer frame = 0 |
+| GPMF | `STMP` (µs absolutos) | inicio de la grabación |
+| GNSS | `GPSU` | **UTC absoluto** |
+| cámara | `creation_time` | hora local mal etiquetada como `Z` |
+
+Reglas:
+
+1. El UTC de referencia sale del **GNSS** (`GPSU`), nunca del
+   `creation_time`: GoPro escribe la hora local con un sufijo `Z` que no
+   significa UTC (en el fichero de referencia son 5 h de diferencia).
+2. El desfase entre el reloj GPMF y el `PTS` del contenedor se deriva
+   bloque a bloque (`PTS` del paquete `gpmd` frente al `STMP` del stream) y
+   se resume con la mediana de todos los bloques.
+3. La zona horaria se separa del error del reloj de la cámara: la primera
+   es un número entero de horas, el segundo es un residuo pequeño.
+4. Cada frame expone su `utc_ns` y un bloque `time_alignment` con el
+   método, la confianza, el offset GPMF→vídeo y el desfase de zona
+   horaria aplicado.
+
+Detalle y código: `services/telemetry/README.md` y
+`services/telemetry/alignment.py`.
+
+## 9.2 Contrato de timestamps de la Raspberry (pendiente)
+
+La Raspberry **aún no se integra**. Cuando se implemente, cada sample que
+llegue de ella debe traer:
+
+| campo | obligatoriedad | significado |
+| --- | --- | --- |
+| `utc_ns` | obligatorio | instante absoluto en UTC (ns desde epoch) |
+| `monotonic_ns` | obligatorio | reloj monotónico del emisor (ns), sin saltos |
+| `source_timestamp` | obligatorio | marca temporal original del sensor |
+
+Reglas de fusión:
+
+1. La AGX fusiona **por UTC**, nunca por índice de sample: vídeo, GPMF y
+   Raspberry tienen tasas y desfases distintos.
+2. `monotonic_ns` permite detectar Lost Events del reloj del emisor (el
+   UTC puede saltar por NTP) y `source_timestamp` documenta el origen de
+   cada muestra.
+3. El instante de captura del vídeo es su `utc_ns` ya alineado con el
+   anchor GNSS. Una muestra de la Raspberry se asocia al frame cuyo
+   `utc_ns` cae en su ventana de tolerancia, **nunca** por posición en la
+   lista.
+4. La Raspberry no aporta un reloj absoluto propio: su `utc_ns` debe venir
+   sincronizado (NTP/PPS contra el mismo UTC de la AGX). Si no puede
+   sincronizarse se marca como no sincronizado y la fusión lo ignora en
+   lugar de alinearlo por índice.
+
 ---
 
 # 10. Dos APIs

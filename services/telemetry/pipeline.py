@@ -41,6 +41,8 @@ class ProcessOutcome:
             "telemetry_path": str(self.telemetry_path),
             "metadata": self.result.metadata,
             "stats": self.result.stats,
+            "time_alignment": self.result.metadata.get("time_alignment"),
+            "video_metadata": self.result.metadata.get("video_metadata"),
         }
 
 

@@ -14,12 +14,13 @@ Servicio que corre en la Jetson AGX Orin.
   (`POST /api/v1/media/{camera_id}/{filename}/telemetry/process`,
   `GET /api/v1/media/{camera_id}/{filename}/telemetry/status`,
   `GET /api/v1/media/{camera_id}/{filename}/frames/{frame_index}/telemetry`)
+- alineación temporal del media: vídeo ↔ GPMF ↔ UTC con anchor GNSS
+  (`GET /api/v1/media/{camera_id}/{filename}/time-alignment`)
 
 ## Funciones reservadas para siguientes etapas
 
 - Media API central
 - fusión GPMF con los sensores de la Raspberry (ZED-F9R / NEO-M8P)
-- sincronización temporal GNSS/video/IMU
 - IA de detección de chispas
 - eventos y base de datos
 

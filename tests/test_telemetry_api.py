@@ -67,13 +67,14 @@ class TelemetryApiTestCase(unittest.TestCase):
 
         return asyncio.run(scenario())
 
-    def _write_fake_sidecars(self, filename="GX010678.MP4", frames=3):
+    def _write_fake_sidecars(self, filename="GX010678.MP4", frames=3,
+                             with_alignment=True):
         video = self.root / "cam2" / filename
         frames_path = frames_path_for(video)
         telemetry_path = telemetry_path_for(video)
         with frames_path.open("w", encoding="utf-8") as handle:
             for index in range(frames):
-                handle.write(json.dumps({
+                frame = {
                     "frame_index": index,
                     "pts": index * 1001,
                     "pts_time_s": index / 120.0,
@@ -93,12 +94,32 @@ class TelemetryApiTestCase(unittest.TestCase):
                     },
                     "accel": {"x": 9.8, "y": 0.0, "z": 0.0, "source": "gopro_gpmf"},
                     "gyro": {"x": 0.0, "y": 0.0, "z": 0.0, "source": "gopro_gpmf"},
-                }) + "\n")
+                }
+                if with_alignment:
+                    frame["utc_ns"] = 1793411741000000000 + index * 8333333
+                    frame["utc_iso"] = "2026-10-31T01:55:41.000000Z"
+                    frame["time_alignment"] = {
+                        "method": "gpsu_gnss_anchor+gpmf_stmp_median",
+                        "confidence": "high",
+                        "gpmf_to_video_offset_ms": -36.01,
+                        "utc_offset_applied_s": 18000.0,
+                        "video_start_utc_ns": 1793411741000000000,
+                        "time_origin_method": "gpsu_gnss_anchor",
+                        "time_origin_confidence": "high",
+                        "inferred_camera_timezone": "UTC-05:00",
+                        "clock_residual_s": 0.69,
+                        "gpmf_to_video_offset_by_stream_ns": {"GPS5": -36010000},
+                    }
+                handle.write(json.dumps(frame) + "\n")
         telemetry_path.write_text(
             json.dumps({
                 "timestamp_s": 0.0,
+                "sensor_time_s": 0.0,
+                "video_time_s": -0.03601,
+                "utc_ns": 1793411741000000000,
                 "source": "gopro_gps",
                 "kind": "gps",
+                "camera_utc": "261031065541.700",
                 "gps": {"lat": -12.0795, "lon": -77.0724, "alt_m": 95.7},
             }) + "\n",
             encoding="utf-8",
@@ -187,6 +208,96 @@ class TelemetryFrameTests(TelemetryApiTestCase):
         )
 
         self.assertEqual(response.status_code, 400)
+
+
+class TimeAlignmentEndpointTests(TelemetryApiTestCase):
+    """El endpoint de alineacion temporal expone el modelo de la AGX."""
+
+    def test_returns_the_alignment_model(self):
+        self._write_fake_sidecars()
+
+        response = self._request(
+            "GET", "/api/v1/media/cam2/GX010678.MP4/time-alignment"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertTrue(body["ok"])
+        alignment = body["time_alignment"]
+        self.assertEqual(alignment["method"], "gpsu_gnss_anchor+gpmf_stmp_median")
+        self.assertEqual(alignment["inferred_camera_timezone"], "UTC-05:00")
+        self.assertEqual(alignment["utc_offset_applied_s"], 18000.0)
+        self.assertAlmostEqual(alignment["gpmf_to_video_offset_ms"], -36.01, places=3)
+
+    def test_reports_the_gnss_drift(self):
+        self._write_fake_sidecars()
+
+        response = self._request(
+            "GET", "/api/v1/media/cam2/GX010678.MP4/time-alignment"
+        )
+
+        drift = response.json()["gnss_drift"]
+        self.assertEqual(drift["count"], 1)
+        self.assertIsNotNone(drift["mean_error_ms"])
+
+    def test_without_sidecars_there_is_no_alignment(self):
+        response = self._request(
+            "GET", "/api/v1/media/cam2/GX010678.MP4/time-alignment"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertIsNone(body["time_alignment"])
+        self.assertEqual(body["gnss_drift"]["count"], 0)
+
+    def test_rejects_invalid_camera_id(self):
+        response = self._request(
+            "GET", "/api/v1/media/cam%202/GX010678.MP4/time-alignment"
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+
+class TelemetryAlignmentExposureTests(TelemetryApiTestCase):
+    """El status y el frame exponen la alineacion temporal."""
+
+    def test_status_exposes_the_alignment(self):
+        self._write_fake_sidecars()
+
+        response = self._request(
+            "GET", "/api/v1/media/cam2/GX010678.MP4/telemetry/status"
+        )
+
+        body = response.json()
+        self.assertIsNotNone(body["time_alignment"])
+        self.assertEqual(
+            body["time_alignment"]["inferred_camera_timezone"], "UTC-05:00"
+        )
+        self.assertIn("video_metadata", body)
+
+    def test_status_without_alignment_is_null(self):
+        self._write_fake_sidecars(with_alignment=False)
+
+        response = self._request(
+            "GET", "/api/v1/media/cam2/GX010678.MP4/telemetry/status"
+        )
+
+        self.assertIsNone(response.json()["time_alignment"])
+
+    def test_frame_exposes_utc_and_alignment(self):
+        self._write_fake_sidecars()
+
+        response = self._request(
+            "GET",
+            "/api/v1/media/cam2/GX010678.MP4/frames/1/telemetry",
+        )
+
+        frame = response.json()["frame"]
+        self.assertIsNotNone(frame["utc_ns"])
+        self.assertTrue(frame["utc_iso"].endswith("Z"))
+        self.assertEqual(
+            frame["time_alignment"]["inferred_camera_timezone"], "UTC-05:00"
+        )
 
 
 class TelemetryProcessTests(TelemetryApiTestCase):
