@@ -10,11 +10,15 @@ Servicio que corre en la Jetson AGX Orin.
 - retransmisión WebSocket de sensores Raspberry vía NX
 - health check del Edge Gateway
 - recepción de media en streaming desde la NX (`PUT /api/v1/storage/media/{camera_id}/{filename}`)
+- telemetría por frame a partir del GPMF del MP4
+  (`POST /api/v1/media/{camera_id}/{filename}/telemetry/process`,
+  `GET /api/v1/media/{camera_id}/{filename}/telemetry/status`,
+  `GET /api/v1/media/{camera_id}/{filename}/frames/{frame_index}/telemetry`)
 
 ## Funciones reservadas para siguientes etapas
 
 - Media API central
-- extracción/fusión GPMF
+- fusión GPMF con los sensores de la Raspberry (ZED-F9R / NEO-M8P)
 - sincronización temporal GNSS/video/IMU
 - IA de detección de chispas
 - eventos y base de datos

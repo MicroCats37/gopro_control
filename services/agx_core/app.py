@@ -1,12 +1,22 @@
+import asyncio
 import hashlib
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 import httpx
 
 from services.agx_core.nx_client import NXGatewayClient
+from services.telemetry.api import (
+    frames_path_for,
+    get_frame_telemetry,
+    telemetry_path_for,
+)
+from services.telemetry.extract import FfmpegError
+from services.telemetry.gpmf import GpmfError
+from services.telemetry.pipeline import process_video
 
 nx = NXGatewayClient()
 
@@ -219,6 +229,137 @@ async def receive_media(
         "path": str(final_path),
         "size_bytes": size_bytes,
         "sha256": digest.hexdigest(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Telemetría por frame: extracción del GPMF de la GoPro y timeline de frames.
+# La NX no interviene: el GPMF viaja dentro del MP4 y el procesado es local
+# de la AGX.
+# ---------------------------------------------------------------------------
+
+def _media_file(camera_id: str, filename: str) -> Path:
+    """Ruta de un fichero de media validando camera_id y filename."""
+    if not CAMERA_ID_PATTERN.fullmatch(camera_id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"camera_id inválido: {camera_id}",
+        )
+
+    if not FILENAME_PATTERN.fullmatch(filename) or filename in (".", ".."):
+        raise HTTPException(
+            status_code=400,
+            detail=f"filename inválido: {filename}",
+        )
+
+    return media_root() / camera_id / filename
+
+
+@app.post("/api/v1/media/{camera_id}/{filename}/telemetry/process")
+async def process_media_telemetry(camera_id: str, filename: str):
+    """Extrae el GPMF del MP4 y genera los sidecars de telemetría.
+
+    No modifica el MP4: escribe ``<video>.frames.jsonl`` y
+    ``<video>.telemetry.jsonl`` junto al vídeo.
+    """
+    video_path = _media_file(camera_id, filename)
+
+    if not video_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"no existe el media: {video_path}",
+        )
+
+    try:
+        outcome = await asyncio.to_thread(process_video, video_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (FfmpegError, GpmfError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"no se pudo procesar la telemetría: {type(exc).__name__}: {exc}",
+        ) from exc
+
+    return outcome.summary()
+
+
+@app.get("/api/v1/media/{camera_id}/{filename}/telemetry/status")
+async def media_telemetry_status(camera_id: str, filename: str):
+    """Estado de los sidecars de telemetría de un media."""
+    video_path = _media_file(camera_id, filename)
+    frames_path = frames_path_for(video_path)
+    telemetry_path = telemetry_path_for(video_path)
+
+    def _describe(path: Path) -> dict:
+        if not path.is_file():
+            return {
+                "path": str(path),
+                "exists": False,
+                "size_bytes": None,
+                "modified_at": None,
+            }
+        stat = path.stat()
+        return {
+            "path": str(path),
+            "exists": True,
+            "size_bytes": stat.st_size,
+            "modified_at": datetime.fromtimestamp(
+                stat.st_mtime, tz=timezone.utc
+            ).isoformat().replace("+00:00", "Z"),
+        }
+
+    frames = _describe(frames_path)
+    if frames["exists"]:
+        with frames_path.open("r", encoding="utf-8") as handle:
+            frames["frame_count"] = sum(1 for line in handle if line.strip())
+    else:
+        frames["frame_count"] = None
+
+    return {
+        "ok": True,
+        "camera_id": camera_id,
+        "filename": filename,
+        "media_exists": video_path.is_file(),
+        "frames": frames,
+        "telemetry": _describe(telemetry_path),
+    }
+
+
+@app.get(
+    "/api/v1/media/{camera_id}/{filename}/frames/{frame_index}/telemetry"
+)
+async def media_frame_telemetry(
+    camera_id: str,
+    filename: str,
+    frame_index: int,
+):
+    """Telemetría de un frame concreto del media."""
+    video_path = _media_file(camera_id, filename)
+    frames_path = frames_path_for(video_path)
+
+    if not frames_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"no hay timeline de telemetría para {filename}: ejecuta "
+                f"POST /api/v1/media/{camera_id}/{filename}/telemetry/process"
+            ),
+        )
+
+    try:
+        frame = await asyncio.to_thread(
+            get_frame_telemetry, frame_index, video_path
+        )
+    except IndexError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return {
+        "ok": True,
+        "camera_id": camera_id,
+        "filename": filename,
+        "frame": frame,
     }
 
 
