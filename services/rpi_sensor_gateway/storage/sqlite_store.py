@@ -200,6 +200,90 @@ class SqliteStore:
         record = self.latest()
         return record.payload if record else None
 
+    def history(
+        self,
+        from_ns: Optional[int] = None,
+        to_ns: Optional[int] = None,
+        limit: int = 500,
+        source: Optional[str] = None,
+    ) -> List[SampleRecord]:
+        """Muestras históricas en orden ``utc_ns`` ascendente.
+
+        El filtro y el límite se aplican en SQL: nunca se carga la tabla
+        completa en memoria. ``ORDER BY utc_ns, id`` hace determinista el
+        resultado cuando varias muestras comparten instante UTC.
+        """
+
+        clauses: List[str] = []
+        params: List[Any] = []
+        if from_ns is not None:
+            clauses.append("utc_ns >= ?")
+            params.append(int(from_ns))
+        if to_ns is not None:
+            clauses.append("utc_ns <= ?")
+            params.append(int(to_ns))
+        if source:
+            clauses.append("source = ?")
+            params.append(str(source))
+
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+
+        with self._lock:
+            if self._conn is None:
+                return []
+            rows = self._conn.execute(
+                "SELECT id, utc_ns, monotonic_ns, source, payload_json, delivered, created_at "
+                "FROM sensor_samples" + where +
+                " ORDER BY utc_ns ASC, id ASC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._to_record(row) for row in rows]
+
+    def storage_status(self) -> Dict[str, Any]:
+        """Foto del almacén para ``/storage/status``.
+
+        Se resuelve con agregados SQL (``COUNT``/``MIN``/``MAX``), sin traer
+        las filas a memoria.
+        """
+
+        with self._lock:
+            if self._conn is None:
+                return {
+                    "wal": False,
+                    "journal_mode": "unknown",
+                    "database_path": self.path,
+                    "total_records": 0,
+                    "pending_records": 0,
+                    "delivered_records": 0,
+                    "oldest_utc_ns": None,
+                    "newest_utc_ns": None,
+                    "db_size_bytes": self._file_size(self.path),
+                }
+
+            journal = self._conn.execute("PRAGMA journal_mode").fetchone()
+            journal_mode = str(journal[0]) if journal else "unknown"
+            row = self._conn.execute(
+                "SELECT COUNT(*), MIN(utc_ns), MAX(utc_ns), "
+                "COALESCE(SUM(CASE WHEN delivered = 1 THEN 1 ELSE 0 END), 0) "
+                "FROM sensor_samples"
+            ).fetchone()
+
+        total = int(row[0]) if row else 0
+        delivered = int(row[3]) if row else 0
+        return {
+            "wal": journal_mode.lower() == "wal",
+            "journal_mode": journal_mode,
+            "database_path": self.path,
+            "total_records": total,
+            "pending_records": total - delivered,
+            "delivered_records": delivered,
+            "oldest_utc_ns": int(row[1]) if row and row[1] is not None else None,
+            "newest_utc_ns": int(row[2]) if row and row[2] is not None else None,
+            "db_size_bytes": self._file_size(self.path),
+            "wal_size_bytes": self._file_size(self.path + "-wal"),
+        }
+
     def count(self, delivered: Optional[bool] = None) -> int:
         """Número de filas, opcionalmente filtrando por ``delivered``."""
 
@@ -274,6 +358,13 @@ class SqliteStore:
     # ------------------------------------------------------------------
     # Utilidades
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _file_size(path: str) -> int:
+        try:
+            return int(os.path.getsize(path))
+        except OSError:
+            return 0
 
     @staticmethod
     def _to_record(row: sqlite3.Row) -> SampleRecord:

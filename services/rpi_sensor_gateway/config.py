@@ -51,12 +51,16 @@ __all__ = [
 #: Candidatos por defecto para el GNSS de respaldo. Se descartan los que ya
 #: estén en uso por el ZED-F9R (el UART es exclusivo).
 #:
-#: ``/dev/ttyAMA0`` (PL011, GPIO 10/11) es el UART secundario de la
-#: Raspberry; ``/dev/serial0`` es su alias cuando el device tree trae el
-#: overlay ``uart1``, que invierte los alias ``serial0``/``serial1``.
+#: La Raspberry expone dos UARTs: el PL011 (``ttyAMA0``) y el mini UART
+#: (``ttyS0``); ``serial0``/``serial1`` son alias que el device tree puede
+#: intercambiar según los overlays. Por eso se prueban ambos nodos reales y
+#: se excluye el que haya ocupado el ZED-F9R, comparando el dispositivo real
+#: y no la cadena del alias.
 NEO_M8P_CANDIDATE_PORTS: Tuple[str, ...] = (
     "/dev/ttyAMA0",
+    "/dev/ttyS0",
     "/dev/serial0",
+    "/dev/serial1",
     "/dev/ttyUSB0",
     "/dev/ttyUSB1",
     "/dev/ttyACM0",
@@ -107,11 +111,11 @@ def _env_bool(name: str, default: bool) -> bool:
 class ZedF9RConfig:
     """UART del ZED-F9R (SparkFun, u-blox ZED-F9R)."""
 
-    #: El ZED-F9R esta cableado al mini UART (GPIO 14/15), cuyo nodo estable
-    #: es ``/dev/ttyS0``. ``/dev/serial0`` solo apunta ahi si el device tree
-    #: **no** trae el overlay ``uart1``: con ese overlay los alias se
-    #: invierten y ``/dev/serial0`` pasa a ser el PL011 (``/dev/ttyAMA0``),
-    #: que es donde esta el GNSS de respaldo.
+    #: El ZED-F9R está cableado a GPIO 14/15. Con ``dtoverlay=uart1`` en sus
+    #: pines por defecto (14/15) el mini UART es ``/dev/ttyS0`` y el PL011
+    #: queda sin esos pines; por eso el nodo estable actual es ``ttyS0``.
+    #: Si se mueve ``uart1`` a 32/33 para liberar GPIO 14/15, el ZED pasa a
+    #: ``/dev/ttyAMA0`` y hay que ajustar ``ZED_F9R_PORT``.
     port: str = "/dev/ttyS0"
     baud: int = 38400
     #: Mensajes UBX que hay que habilitar por CFG-MSG al arrancar.

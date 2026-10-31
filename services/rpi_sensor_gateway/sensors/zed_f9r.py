@@ -8,8 +8,9 @@ Dos-discovery importante
 
 El ZED-F9R entrega **NMEA por defecto** y **no** responde a los POLL de UBX
 mientras el protocolo UBX esté deshabilitado en el puerto. El servicio, al
-arrancar, habilita por UART1 los mensajes UBX que necesita con ``UBX-CFG-MSG``
-(clase 0x06, id 0x01):
+arrancar, habilita primero UBX en la entrada/salida de UART1 con
+``UBX-CFG-PRT`` (clase 0x06, id 0x00) y después los mensajes que necesita con
+``UBX-CFG-MSG`` (clase 0x06, id 0x01):
 
 ===========  ======  ==========  ==========================================
 Mensaje      Clase   ID          Para qué
@@ -39,7 +40,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .base import SensorBase
 
-__all__ = ["ZedF9RSensor"]
+__all__ = ["ZedF9RSensor", "cfg_msg_payload", "cfg_prt_payload"]
 
 #: Descripción de UBX-fixType (idéntica a la de ``train_navigation``).
 FIX_TYPE_NAMES = {
@@ -98,6 +99,35 @@ _UBX_MESSAGES = (
     (0x10, 0x15, "ESF-INS"),
     (0x10, 0x03, "ESF-RAW"),
 )
+
+#: ``CFG-PRT``: UART1, 8N1, UBX+NMEA de entrada y salida.
+CFG_PRT_MODE_8N1 = 0x000008C0
+CFG_PRT_PROTO_UBX_NMEA = 0x0003
+
+
+def cfg_prt_payload(baud: int) -> bytes:
+    """Payload de ``UBX-CFG-PRT`` para habilitar UBX en UART1."""
+
+    rate = int(baud)
+    return bytes([
+        0x01, 0x00,              # portID = UART1, reserved
+        0x00, 0x00,              # txReady
+        CFG_PRT_MODE_8N1 & 0xFF, (CFG_PRT_MODE_8N1 >> 8) & 0xFF,
+        (CFG_PRT_MODE_8N1 >> 16) & 0xFF, (CFG_PRT_MODE_8N1 >> 24) & 0xFF,
+        rate & 0xFF, (rate >> 8) & 0xFF,
+        (rate >> 16) & 0xFF, (rate >> 24) & 0xFF,
+        CFG_PRT_PROTO_UBX_NMEA & 0xFF, (CFG_PRT_PROTO_UBX_NMEA >> 8) & 0xFF,
+        CFG_PRT_PROTO_UBX_NMEA & 0xFF, (CFG_PRT_PROTO_UBX_NMEA >> 8) & 0xFF,
+        0x00, 0x00,              # flags
+        0x00, 0x00,              # reserved
+    ])
+
+
+def cfg_msg_payload(cls: int, mid: int, rate_uart1: int = 1) -> bytes:
+    """Payload de ``UBX-CFG-MSG``: tasa del mensaje en UART1."""
+
+    return bytes([cls & 0xFF, mid & 0xFF, 0x00, rate_uart1 & 0xFF,
+                  0x00, 0x00, 0x00, 0x00])
 
 
 def _utc_ns_from_parts(year: int, month: int, day: int,
@@ -175,9 +205,25 @@ class ZedF9RSensor(SensorBase):
         from pyubx2 import UBXMessage, SET
 
         self._pending_cfg_requests = []
+
+        # CFG-PRT: UBX puede estar deshabilitado en la entrada UART1 tras un
+        # ciclo de alimentación. Sin este paso el receptor ignora los
+        # CFG-MSG y el gateway se queda solo con NMEA (sin UTC ni NAV-PVT).
+        prt_payload = cfg_prt_payload(self.baud)
+        try:
+            stream.write(
+                UBXMessage("CFG", "CFG-PRT", SET, payload=prt_payload).serialize()
+            )
+            stream.flush()
+            self._pending_cfg_requests.append("CFG-PRT")
+            self._ubx_enabled["CFG-PRT"] = True
+        except Exception:
+            self._ubx_enabled["CFG-PRT"] = False
+        time.sleep(0.1)
+
         for cls, mid, label in _UBX_MESSAGES:
             try:
-                payload = bytes([cls, mid, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00])
+                payload = cfg_msg_payload(cls, mid)
                 stream.write(UBXMessage("CFG", "CFG-MSG", SET, payload=payload).serialize())
                 stream.flush()
                 self._pending_cfg_requests.append(label)

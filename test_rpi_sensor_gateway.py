@@ -11,6 +11,7 @@ vibración, almacén SQLite con WAL y store-and-forward, forma del payload de
 telemetría y defaults del bridge de la NX.
 """
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -20,11 +21,15 @@ import tempfile
 import time
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = (
+    _TEST_DIR
+    if os.path.isdir(os.path.join(_TEST_DIR, "services"))
+    else os.path.dirname(_TEST_DIR)
+)
+sys.path.insert(0, REPO_ROOT)
 
-REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
-
-from services.rpi_sensor_gateway.app import SensorGateway
+from services.rpi_sensor_gateway.app import SensorGateway, create_app
 from services.rpi_sensor_gateway.config import (
     Icm20948Config,
     NeoM8PConfig,
@@ -44,6 +49,8 @@ from services.rpi_sensor_gateway.telemetry.schema import (
     PositionMethod,
     PositionSource,
     TimestampSource,
+    make_sample_id,
+    normalize_sample,
 )
 from services.rpi_sensor_gateway.telemetry.vibration import VibrationWindow
 
@@ -274,6 +281,327 @@ class SqliteStoreTest(unittest.TestCase):
         self.assertEqual(self.store.latest_payload(), {"n": 2})
 
 
+# ---------------------------------------------------------------------------
+# Historial local y estado del almacén
+# ---------------------------------------------------------------------------
+
+class SqliteHistoryTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "telemetry.db")
+        self.store = SqliteStore(self.path, retention_seconds=3600.0)
+        self.store.open()
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _seed(self):
+        # Insertadas desordenadas a propósito: el historial ordena por utc_ns.
+        for utc_ns, source in (
+            (50, "zed_f9r"),
+            (10, "neo_m8p_backup"),
+            (30, "zed_f9r"),
+            (20, "none"),
+            (40, "zed_f9r"),
+        ):
+            self.store.store(
+                utc_ns,
+                utc_ns + 1000,
+                source,
+                {"timestamp": {"utc_ns": utc_ns}},
+                delivered=False,
+            )
+
+    def test_history_orders_by_utc_ns_ascending(self):
+        self._seed()
+        records = self.store.history()
+        self.assertEqual([record.utc_ns for record in records], [10, 20, 30, 40, 50])
+
+    def test_history_filters_by_range_source_and_limit(self):
+        self._seed()
+        self.assertEqual(
+            [r.utc_ns for r in self.store.history(from_ns=20, to_ns=40)],
+            [20, 30, 40],
+        )
+        self.assertEqual(
+            [r.utc_ns for r in self.store.history(source="zed_f9r")],
+            [30, 40, 50],
+        )
+        self.assertEqual(
+            [r.utc_ns for r in self.store.history(limit=2)],
+            [10, 20],
+        )
+        self.assertEqual(
+            [r.utc_ns for r in self.store.history(from_ns=35)],
+            [40, 50],
+        )
+        self.assertEqual(
+            [r.utc_ns for r in self.store.history(to_ns=30)],
+            [10, 20, 30],
+        )
+
+    def test_storage_status_snapshot(self):
+        empty = self.store.storage_status()
+        self.assertTrue(empty["wal"])
+        self.assertEqual(empty["database_path"], self.path)
+        self.assertEqual(empty["total_records"], 0)
+        self.assertEqual(empty["pending_records"], 0)
+        self.assertEqual(empty["delivered_records"], 0)
+        self.assertIsNone(empty["oldest_utc_ns"])
+        self.assertIsNone(empty["newest_utc_ns"])
+        self.assertGreaterEqual(empty["db_size_bytes"], 0)
+
+        self._seed()
+        oldest = self.store.history(limit=1)[0]
+        self.store.mark_delivered([oldest.id])
+
+        status = self.store.storage_status()
+        for key in (
+            "wal",
+            "database_path",
+            "total_records",
+            "pending_records",
+            "delivered_records",
+            "oldest_utc_ns",
+            "newest_utc_ns",
+            "db_size_bytes",
+        ):
+            self.assertIn(key, status)
+        self.assertEqual(status["total_records"], 5)
+        self.assertEqual(status["pending_records"], 4)
+        self.assertEqual(status["delivered_records"], 1)
+        self.assertEqual(status["oldest_utc_ns"], 10)
+        self.assertEqual(status["newest_utc_ns"], 50)
+        self.assertGreater(status["db_size_bytes"], 0)
+
+    def test_pending_reads_do_not_mark_delivered(self):
+        self._seed()
+        before = self.store.storage_status()
+        records = self.store.pending(2)
+        self.assertEqual(len(records), 2)
+        after = self.store.storage_status()
+        self.assertEqual(before["pending_records"], after["pending_records"])
+        self.assertEqual(before["delivered_records"], after["delivered_records"])
+
+
+# ---------------------------------------------------------------------------
+# Contrato determinista y endpoints HTTP/WS
+# ---------------------------------------------------------------------------
+
+class SampleIdContractTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.config = load_config()
+        object.__setattr__(
+            self.config,
+            "sqlite_path",
+            os.path.join(self.tmp.name, "telemetry.db"),
+        )
+        self.gateway = SensorGateway(self.config)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_make_sample_id_is_deterministic(self):
+        self.assertEqual(make_sample_id(1700000000000000000, 1), "rpi-1700000000000000000-1")
+        self.assertEqual(
+            make_sample_id(1700000000000000000, 1),
+            make_sample_id(1700000000000000000, 1),
+        )
+
+    def test_every_sample_gets_a_unique_monotonic_id(self):
+        first = self.gateway.build_sample()
+        second = self.gateway.build_sample()
+
+        for sample in (first, second):
+            self.assertRegex(sample["sample_id"], r"^rpi-\d+-\d+$")
+            utc_part, sequence_part = sample["sample_id"][4:].rsplit("-", 1)
+            self.assertEqual(int(utc_part), sample["timestamp"]["utc_ns"])
+            self.assertGreater(int(sequence_part), 0)
+
+        self.assertNotEqual(first["sample_id"], second["sample_id"])
+        first_sequence = int(first["sample_id"].rsplit("-", 1)[1])
+        second_sequence = int(second["sample_id"].rsplit("-", 1)[1])
+        self.assertEqual(second_sequence, first_sequence + 1)
+
+    def test_normalize_fills_missing_blocks_and_derives_the_id(self):
+        sample = normalize_sample({"timestamp": {"utc_ns": 42}}, fallback_sequence=9)
+        self.assertEqual(sample["sample_id"], "rpi-42-9")
+        self.assertEqual(sample["position"], {})
+        for key in ("zed_f9r", "neo_m8p", "icm20948"):
+            self.assertEqual(sample[key], {"available": False, "reason": "no_data"})
+
+    def test_normalize_keeps_an_existing_sample_id(self):
+        sample = normalize_sample({"sample_id": "rpi-7-3"})
+        self.assertEqual(sample["sample_id"], "rpi-7-3")
+        self.assertIn("timestamp", sample)
+
+
+class ApiEndpointsTest(unittest.TestCase):
+
+    def setUp(self):
+        from fastapi.testclient import TestClient
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        config = load_config()
+        object.__setattr__(
+            config,
+            "sqlite_path",
+            os.path.join(self.tmp.name, "api.db"),
+        )
+        self.application = create_app(config)
+        self.gateway = self.application.state.gateway
+
+        async def fake_start():
+            self.gateway.store.open()
+
+        async def fake_stop():
+            self.gateway.store.close()
+
+        # En estas pruebas no se arrancan los sensores reales.
+        self.gateway.start = fake_start
+        self.gateway.stop = fake_stop
+
+        self.client_context = TestClient(self.application)
+        self.client = self.client_context.__enter__()
+        self.addCleanup(self.client_context.__exit__, None, None, None)
+
+    def _seed(self):
+        for utc_ns, source in (
+            (50, "zed_f9r"),
+            (10, "neo_m8p_backup"),
+            (30, "zed_f9r"),
+            (20, "none"),
+            (40, "zed_f9r"),
+        ):
+            self.gateway.store.store(
+                utc_ns,
+                utc_ns + 1000,
+                source,
+                {"timestamp": {"utc_ns": utc_ns}},
+                delivered=False,
+            )
+
+    def test_health_and_storage_status(self):
+        health = self.client.get("/health")
+        self.assertEqual(health.status_code, 200)
+        self.assertTrue(health.json()["ok"])
+
+        status = self.client.get("/storage/status")
+        self.assertEqual(status.status_code, 200)
+        body = status.json()
+        for key in (
+            "wal",
+            "database_path",
+            "total_records",
+            "pending_records",
+            "delivered_records",
+            "oldest_utc_ns",
+            "newest_utc_ns",
+            "db_size_bytes",
+        ):
+            self.assertIn(key, body)
+        self.assertTrue(body["wal"])
+
+    def test_latest_returns_503_without_samples(self):
+        response = self.client.get("/telemetry/latest")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["error"], "no_samples")
+
+    def test_latest_normalizes_a_legacy_sample(self):
+        self.gateway.store.store(
+            50, 1050, "zed_f9r", {"timestamp": {"utc_ns": 50}}, delivered=False)
+        response = self.client.get("/telemetry/latest")
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["sample_id"], "rpi-50-1")
+        for key in ("position", "zed_f9r", "neo_m8p", "icm20948"):
+            self.assertIn(key, body)
+
+    def test_history_returns_utc_ordered_items(self):
+        self._seed()
+        response = self.client.get("/telemetry/history")
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["count"], 5)
+        self.assertEqual(
+            [item["timestamp"]["utc_ns"] for item in body["items"]],
+            [10, 20, 30, 40, 50],
+        )
+        for item in body["items"]:
+            self.assertRegex(item["sample_id"], r"^rpi-\d+-\d+$")
+
+    def test_history_filters_and_limits(self):
+        self._seed()
+        ranged = self.client.get("/telemetry/history", params={
+            "from_ns": 20, "to_ns": 40}).json()
+        self.assertEqual(ranged["count"], 3)
+
+        by_source = self.client.get("/telemetry/history", params={
+            "source": "zed_f9r"}).json()
+        self.assertEqual(by_source["count"], 3)
+
+        limited = self.client.get("/telemetry/history", params={"limit": 2}).json()
+        self.assertEqual(limited["count"], 2)
+        self.assertEqual(limited["limit"], 2)
+
+    def test_history_rejects_an_inverted_range(self):
+        response = self.client.get("/telemetry/history", params={
+            "from_ns": 20, "to_ns": 10})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "invalid_range")
+
+    def test_history_limit_bounds(self):
+        for limit in (0, 5001):
+            response = self.client.get("/telemetry/history", params={"limit": limit})
+            self.assertEqual(response.status_code, 422, "limit=%s" % limit)
+
+    def test_storage_pending_is_read_only(self):
+        self._seed()
+        before = self.client.get("/storage/status").json()
+
+        first = self.client.get("/storage/pending", params={"limit": 2})
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json()["count"], 2)
+        self.assertEqual(len(first.json()["items"]), 2)
+
+        after = self.client.get("/storage/status").json()
+        self.assertEqual(before["pending_records"], after["pending_records"])
+        self.assertEqual(before["delivered_records"], after["delivered_records"])
+
+        second = self.client.get("/storage/pending", params={"limit": 2}).json()
+        self.assertEqual(second["count"], 2)
+        self.assertEqual(first.json()["items"][0]["id"], second["items"][0]["id"])
+
+    def test_ws_replays_before_it_streams_live(self):
+        self._seed()
+        with self.client.websocket_connect("/ws/telemetry") as websocket:
+            replayed = [websocket.receive_json() for _ in range(5)]
+            for message in replayed:
+                self.assertEqual(message["delivery_mode"], "replay")
+                self.assertRegex(message["sample_id"], r"^rpi-\d+-\d+$")
+            # El replay conserva el orden de inserción (stream), no utc_ns:
+            # el historial es el que ordena por utc_ns.
+            self.assertEqual(
+                [message["timestamp"]["utc_ns"] for message in replayed],
+                [50, 10, 30, 20, 40],
+            )
+
+            live_sample = self.gateway.build_sample()
+            self.client.portal.call(self.gateway._publish, live_sample)
+            live = websocket.receive_json()
+            self.assertEqual(live["delivery_mode"], "live")
+            self.assertEqual(live["sample_id"], live_sample["sample_id"])
+
+        status = self.client.get("/storage/status").json()
+        self.assertEqual(status["pending_records"], 0)
+        self.assertEqual(status["delivered_records"], 6)
+
+
 def time_now_ns():
     import time
 
@@ -418,16 +746,20 @@ def wait_until(predicate, timeout=10.0, interval=0.02):
 
 
 class FakeIcmBus:
-    """Bus I2C simulado con un ICM-20948 en 0x69.
+    """Bus I2C simulado con un ICM-20948 (o MPU) en 0x69.
 
     ``z_g_series`` es la serie de aceleración del eje Z que el sensor devuelve
-    en cada lectura (en g); el resto de ejes vale cero.
+    en cada lectura (en g); el resto de ejes vale cero. El registro de banco
+    del ICM-20948 se emula para comprobar la secuencia de configuración.
     """
 
-    def __init__(self, z_g_series):
+    def __init__(self, z_g_series, who_am_i=0xEA, temp_raw=5056):
         self.z_g_series = list(z_g_series)
+        self.who_am_i = who_am_i
+        self.temp_raw = temp_raw
         self.writes = []
         self.index = 0
+        self.bank = 0
         self.closed = False
 
     def _last_write(self, register, default=0x00):
@@ -438,22 +770,30 @@ class FakeIcmBus:
 
     def read_byte_data(self, address, register):
         if register == 0x00:
-            return 0xEA
-        if register in (0x19, 0x1A, 0x6B, 0x6C):
+            return self.who_am_i
+        if register == 0x7F:
+            return self.bank
+        if register in (0x06, 0x07, 0x19, 0x1A, 0x6B, 0x6C):
             return self._last_write(register)
         return 0x00
 
     def write_byte_data(self, address, register, value):
         self.writes.append((address, register, value))
+        if register == 0x7F:
+            self.bank = value
 
     def read_i2c_block_data(self, address, register, length):
         z_g = self.z_g_series[self.index % len(self.z_g_series)]
         self.index += 1
         accel_z = int(round(z_g * ACCEL_LSB_PER_G))
-        # Los registros de datos del ICM-20948 son big-endian.
-        payload = b"".join(struct.pack(">h", value) for value in (
-            0, 0, accel_z, 0, 0, 0, 0,
-        ))
+        # Los registros de datos son big-endian.
+        if self.who_am_i == 0xEA:
+            # ICM-20948: accel(6), giroscopio(6), temperatura(2).
+            values = (0, 0, accel_z, 0, 0, 0, self.temp_raw)
+        else:
+            # MPU-6050: accel(6), temperatura(2), giroscopio(6).
+            values = (0, 0, accel_z, self.temp_raw, 0, 0, 0)
+        payload = b"".join(struct.pack(">h", value) for value in values)
         return payload[:length]
 
     def close(self):
@@ -577,8 +917,8 @@ class Icm20948DriverTest(unittest.TestCase):
         else:
             sys.modules["smbus2"] = self._real_smbus2
 
-    def _start(self, z_g_series, read_rate_hz=200.0, window_s=60.0):
-        self.bus = FakeIcmBus(z_g_series)
+    def _start(self, z_g_series, read_rate_hz=200.0, window_s=60.0, who_am_i=0xEA):
+        self.bus = FakeIcmBus(z_g_series, who_am_i=who_am_i)
         sys.modules["smbus2"] = FakeSmbus2(self.bus)
         sensor = Icm20948Sensor(
             candidate_buses=(1,),
@@ -597,6 +937,8 @@ class Icm20948DriverTest(unittest.TestCase):
         status = sensor.status()
         self.assertTrue(status["available"])
         self.assertEqual(status["who_am_i"], "0xEA")
+        self.assertEqual(status["profile"], "icm20948")
+        self.assertEqual(status["model"], "ICM-20948")
         self.assertEqual(status["bus"], 1)
         self.assertEqual(status["address"], "0x69")
         self.assertIsNone(status["error"])
@@ -606,18 +948,25 @@ class Icm20948DriverTest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: sensor.status()["sample_count"] >= 5))
 
         written = {reg: value for _address, reg, value in self.bus.writes}
-        # El mapa de registros del ICM-20948 usa 0x19/0x1A (no 0x1C/0x1B).
-        self.assertIn(0x19, written)
-        self.assertIn(0x1A, written)
-        # La tasa de salida (ODR) vive en los bits [7:5]: si vale 0 el sensor
-        # no produce ninguna muestra.
-        self.assertTrue(written[0x19] & 0xE0, "ODR del acelerometro inactivo")
-        self.assertTrue(written[0x1A] & 0xE0, "ODR del giroscopio inactivo")
+        # El ICM-20948 usa registros por bancos: PWR_MGMT_1/2 en el banco 0.
+        self.assertEqual(written.get(0x06), 0x01)
+        self.assertEqual(written.get(0x07), 0x00)
+        # Se configura el banco 2 con divisores de ODR no nulos y se vuelve
+        # al banco 0 para leer los datos.
+        bank_writes = [value for _a, reg, value in self.bus.writes if reg == 0x7F]
+        self.assertIn(0x20, bank_writes)
+        self.assertEqual(bank_writes[-1], 0x00)
+        self.assertTrue(written.get(0x00, 0) > 0, "divisor del giroscopio inactivo")
+        self.assertTrue(written.get(0x04, 0) > 0, "divisor del acelerometro inactivo")
+        self.assertEqual(written.get(0x0D), 0x01)
         # Rango: +-2 g (16384 LSB/g) y +-250 dps (131 LSB/dps).
-        self.assertEqual(written[0x19] & 0x07, 0)
-        self.assertEqual(written[0x1A] & 0x07, 0)
-        # Despertar el sensor.
-        self.assertEqual(written.get(0x6B) & 0x01, 1)
+        self.assertEqual(written.get(0x07), 0x00)
+
+        status = sensor.status()
+        self.assertGreater(status["accel_odr_hz"], 0.0)
+        self.assertGreater(status["gyro_odr_hz"], 0.0)
+        self.assertIsNotNone(status["accel_smplrt_div"])
+        self.assertIsNotNone(status["gyro_smplrt_div"])
 
     def test_publishes_the_raw_values_without_filtering(self):
         sensor = self._start([1.0])
@@ -625,13 +974,40 @@ class Icm20948DriverTest(unittest.TestCase):
 
         sample = sensor.status()["sample"]
         self.assertIsNotNone(sample)
+        self.assertEqual(sample["profile"], "icm20948")
         self.assertEqual(sample["accel_raw"], {"x": 0, "y": 0, "z": 16384})
         self.assertEqual(sample["gyro_raw"], {"x": 0, "y": 0, "z": 0})
         self.assertAlmostEqual(sample["accel_g"]["z"], 1.0, places=6)
         self.assertAlmostEqual(sample["accel_mps2"]["z"], 9.80665, places=4)
         self.assertAlmostEqual(sample["gyro_dps"]["z"], 0.0, places=6)
+        self.assertAlmostEqual(sample["temp_c"], 5056 / 333.87 + 21.0, places=4)
         self.assertEqual(sample["scale"]["accel_lsb_per_g"], 16384.0)
         self.assertEqual(sample["scale"]["gyro_lsb_per_dps"], 131.0)
+
+    def test_supports_the_mpu_linear_register_map(self):
+        sensor = self._start([1.0], who_am_i=0x12)
+        self.assertTrue(wait_until(lambda: sensor.status()["sample_count"] >= 5))
+
+        status = sensor.status()
+        self.assertEqual(status["who_am_i"], "0x12")
+        self.assertEqual(status["profile"], "mpu")
+        self.assertEqual(status["model"], "MPU-6050/ICM-20689")
+
+        written = {reg: value for _address, reg, value in self.bus.writes}
+        self.assertIn(0x6B, written)
+        self.assertIn(0x19, written)
+        self.assertIn(0x1A, written)
+        self.assertNotIn(0x7F, written)
+        self.assertEqual(written[0x6B], 0x01)
+        self.assertTrue(written[0x19] & 0xE0)
+        self.assertTrue(written[0x1A] & 0xE0)
+
+        sample = status["sample"]
+        self.assertEqual(sample["profile"], "mpu")
+        self.assertEqual(sample["accel_raw"]["z"], 16384)
+        self.assertAlmostEqual(
+            sample["temp_c"], 5056 / 340.0 + 36.53, places=4
+        )
 
     def test_computes_the_vibration_statistics_of_the_z_axis(self):
         sensor = self._start([0.0, 1.5])
@@ -695,6 +1071,26 @@ class NeoM8PProtocolSniffTest(unittest.TestCase):
         from services.rpi_sensor_gateway.sensors.neo_m8p import sniff_protocol
 
         self.assertIsNone(sniff_protocol(b""))
+
+
+class ZedF9RConfigPayloadTest(unittest.TestCase):
+
+    def test_cfg_prt_enables_ubx_and_preserves_the_baud(self):
+        from services.rpi_sensor_gateway.sensors.zed_f9r import cfg_prt_payload
+
+        payload = cfg_prt_payload(38400)
+        self.assertEqual(len(payload), 20)
+        self.assertEqual(payload[0], 0x01)  # UART1
+        self.assertEqual(payload[4:8], (0x000008C0).to_bytes(4, "little"))
+        self.assertEqual(payload[8:12], (38400).to_bytes(4, "little"))
+        self.assertEqual(payload[12:14], (0x0003).to_bytes(2, "little"))
+        self.assertEqual(payload[14:16], (0x0003).to_bytes(2, "little"))
+
+    def test_cfg_msg_enables_the_message_on_uart1(self):
+        from services.rpi_sensor_gateway.sensors.zed_f9r import cfg_msg_payload
+
+        payload = cfg_msg_payload(0x01, 0x07)
+        self.assertEqual(payload, bytes([0x01, 0x07, 0x00, 0x01, 0, 0, 0, 0]))
 
 
 class DeviceResolutionTest(unittest.TestCase):
@@ -816,11 +1212,11 @@ class GatewayConfigDefaultsTest(unittest.TestCase):
         self.assertEqual(load_config().zed.port, "/dev/ttyS0")
         self.assertEqual(load_config().zed.baud, 38400)
 
-    def test_neo_candidates_include_the_secondary_uart(self):
+    def test_neo_candidates_include_both_uarts_and_their_aliases(self):
         from services.rpi_sensor_gateway.config import NEO_M8P_CANDIDATE_PORTS
 
-        self.assertIn("/dev/ttyAMA0", NEO_M8P_CANDIDATE_PORTS)
-        self.assertIn("/dev/serial0", NEO_M8P_CANDIDATE_PORTS)
+        for port in ("/dev/ttyAMA0", "/dev/ttyS0", "/dev/serial0", "/dev/serial1"):
+            self.assertIn(port, NEO_M8P_CANDIDATE_PORTS)
 
     def test_icm_candidates_cover_bus_1_and_address_0x69(self):
         from services.rpi_sensor_gateway.config import (

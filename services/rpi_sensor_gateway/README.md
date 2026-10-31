@@ -18,12 +18,16 @@ Raspberry /ws/telemetry  ->  NX /ws/sensors  ->  AGX /ws/sensors
 | `GET /gnss/status` | estado detallado del ZED-F9R y del NEO-M8P |
 | `GET /imu/status` | estado del ICM-20948 y de la IMU interna del ZED-F9R |
 | `GET /telemetry/latest` | última muestra de telemetría |
-| `WS /ws/telemetry` | flujo de telemetría (con reenvío de pendientes) |
+| `GET /telemetry/history` | historial local: `from_ns`, `to_ns`, `limit` (500, máx. 5000), `source` |
+| `GET /storage/status` | WAL, ruta, totales, pendientes, entregados y tamaño |
+| `GET /storage/pending` | pendientes de entrega (`limit`), solo lectura |
+| `WS /ws/telemetry` | flujo de telemetría (replay de pendientes y luego vivo) |
 
 ## Contrato de telemetría
 
 ```json
 {
+  "sample_id": "rpi-1793452254999790326-1",
   "timestamp": {
     "utc_ns": 1793452254999790326,
     "utc_iso": "2026-10-31T13:10:54.999790+00:00",
@@ -43,11 +47,14 @@ Raspberry /ws/telemetry  ->  NX /ws/sensors  ->  AGX /ws/sensors
 }
 ```
 
+* `sample_id`: determinista `rpi-<utc_ns>-<sequence>`; no usa UUID aleatorio.
 * `position.source`: `zed_f9r` -> `neo_m8p_backup` -> `unavailable`.
 * `position.method`: `direct` o `unavailable`. **Nunca** `inertial_estimate`.
 * `timestamp.timestamp_source`: `gnss` (UTC del ZED-F9R) o `system`.
-* Los datos de los tres sensores se publican siempre; la selección de
-  posición solo afecta al bloque `position`.
+* Los bloques ausentes se normalizan a `{}` / `{"available": false}`; nunca
+  desaparecen del contrato.
+* Los mensajes de `/ws/telemetry` añaden `delivery_mode`: `replay` para el
+  buffer reenviado al conectar y `live` para el flujo nuevo.
 
 ## Timestamps
 
@@ -65,9 +72,13 @@ no se puede alinear con el vídeo con la misma confianza.
   delivered, created_at)` con índices sobre `utc_ns` y `delivered`.
 * Cada muestra se guarda **siempre**. `delivered = 0` mientras nadie la ha
   recibido; cuando un cliente WebSocket se conecta, el servidor le reenvía las
-  pendientes y las marca como entregadas.
+  pendientes (`delivery_mode=replay`) y después sigue con el flujo vivo
+  (`delivery_mode=live`).
 * **No se borra nada al entregar**: el borrado solo ocurre por retención
   (`RETENTION_SECONDS`, `0` desactiva el borrado).
+* `GET /telemetry/history` consulta por rango UTC y fuente con `LIMIT` en SQL
+  (no carga la tabla entera) y devuelve `{count, items}` en orden `utc_ns`.
+* `GET /storage/pending` es solo lectura: no cambia `delivered`.
 
 ## Uarts y alias del device tree
 

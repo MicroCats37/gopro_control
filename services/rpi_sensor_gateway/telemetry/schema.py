@@ -4,6 +4,7 @@ Este módulo fija la forma exacta del JSON que viaja por ``/ws/telemetry`` y
 que consume la AGX. La estructura es **exactamente**::
 
     {
+      "sample_id": "rpi-<utc_ns>-<sequence>",
       "timestamp": {
         "utc_ns": int,
         "utc_iso": str,
@@ -25,6 +26,11 @@ que consume la AGX. La estructura es **exactamente**::
       "neo_m8p": {...},
       "icm20948": {...}
     }
+
+``sample_id`` es determinista y no aleatorio: ``rpi-<utc_ns>-<sequence>``,
+donde ``sequence`` es un contador monótono del proceso. Los mensajes WebSocket
+añaden ``delivery_mode`` (``live`` o ``replay``) sin modificar el payload
+almacenado.
 
 Los valores de ``position.source`` y ``position.method`` son los mismos que
 usa el contrato de la AGX (``services/telemetry/schema.py``):
@@ -51,6 +57,8 @@ __all__ = [
     "PositionQuality",
     "SampleTiming",
     "TimestampSource",
+    "make_sample_id",
+    "normalize_sample",
 ]
 
 
@@ -157,10 +165,60 @@ class SampleTiming:
 
 
 #: Claves que todo payload de telemetría debe llevar en la raíz.
-TELEMETRY_ROOT_KEYS = ("timestamp", "position", "zed_f9r", "neo_m8p", "icm20948")
+TELEMETRY_ROOT_KEYS = (
+    "sample_id",
+    "timestamp",
+    "position",
+    "zed_f9r",
+    "neo_m8p",
+    "icm20948",
+)
 
 
 def empty_sensor_payload() -> Dict[str, Any]:
     """Payload vacío de un sensor que no ha-reported nada todavía."""
 
     return {"available": False, "reason": "no_data"}
+
+
+def make_sample_id(utc_ns: int, sequence: int) -> str:
+    """Identificador determinista de una muestra.
+
+    No usa UUID ni aleatoriedad: el mismo ``utc_ns`` y la misma ``sequence``
+    producen siempre el mismo ``sample_id``. La secuencia desambigua muestras
+    que comparten UTC (por ejemplo, cuando el ZED-F9R entrega NAV-PVT cada
+    varios segundos y el lazo de muestreo publica más rápido).
+    """
+
+    return "rpi-%d-%d" % (int(utc_ns), int(sequence))
+
+
+def normalize_sample(
+    payload: Any, fallback_sequence: Optional[int] = None
+) -> Dict[str, Any]:
+    """Devuelve una copia del payload con el contrato completo.
+
+    Los bloques ausentes se rellenan con ``{}`` y los sensores ausentes con
+    ``{"available": false}``. Si la muestra guardada es anterior a la
+    introducción de ``sample_id``, se deriva de forma determinista a partir de
+    ``utc_ns`` y del número de fila (``fallback_sequence``). Nunca modifica el
+    JSON almacenado en SQLite.
+    """
+
+    result: Dict[str, Any] = dict(payload) if isinstance(payload, dict) else {}
+    result.setdefault("timestamp", {})
+    result.setdefault("position", {})
+    for key in ("zed_f9r", "neo_m8p", "icm20948"):
+        result.setdefault(key, empty_sensor_payload())
+
+    if not result.get("sample_id"):
+        timestamp = result.get("timestamp")
+        utc_ns = timestamp.get("utc_ns") if isinstance(timestamp, dict) else None
+        if utc_ns is None and isinstance(payload, dict):
+            utc_ns = payload.get("utc_ns")
+        if utc_ns is not None and fallback_sequence is not None:
+            result["sample_id"] = make_sample_id(utc_ns, fallback_sequence)
+        else:
+            result["sample_id"] = None
+
+    return result

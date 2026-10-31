@@ -11,9 +11,16 @@ Endpoints
     Estado detallado del ICM-20948 (incluye estadísticas de vibración).
 ``GET /telemetry/latest``
     Última muestra de telemetría publicada.
+``GET /telemetry/history``
+    Historial local paginado por rango UTC y fuente.
+``GET /storage/status``
+    Estado del almacén SQLite local.
+``GET /storage/pending``
+    Muestras pendientes de entrega (solo lectura).
 ``WS /ws/telemetry``
     Flujo de telemetría. Al conectar, el servidor reenvía las muestras
     pendientes (store-and-forward) y después sigue con las muestras en vivo.
+    Cada mensaje incluye ``delivery_mode`` (``replay`` o ``live``).
 
 Flujo de datos
 --------------
@@ -26,6 +33,7 @@ Flujo de datos
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -34,7 +42,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 from .config import (
@@ -51,7 +59,12 @@ from .sensors.neo_m8p import NeoM8PSensor
 from .sensors.zed_f9r import ZedF9RSensor
 from .storage.sqlite_store import SqliteStore
 from .telemetry.position import build_position
-from .telemetry.schema import SampleTiming, TimestampSource
+from .telemetry.schema import (
+    SampleTiming,
+    TimestampSource,
+    make_sample_id,
+    normalize_sample,
+)
 
 __all__ = ["app", "create_app", "main"]
 
@@ -92,6 +105,11 @@ class SensorGateway:
 
         self._subscribers: Set[WebSocket] = set()
         self._lock = asyncio.Lock()
+        #: Serializa "guardar + emitir" frente a "replay + suscribir", para que
+        #: el replay siempre preceda al flujo vivo y no haya duplicados.
+        self._delivery_lock = asyncio.Lock()
+        #: Contador monótono para el ``sample_id`` determinista del proceso.
+        self._sequence = itertools.count(1)
         self._task: Optional[asyncio.Task] = None
         self._stopping = False
 
@@ -153,8 +171,10 @@ class SensorGateway:
 
         # Timestamp: se prefiere el UTC del ZED-F9R; si no, el del sistema.
         timing = self._build_timing(zed_fix)
+        sequence = next(self._sequence)
 
         return {
+            "sample_id": make_sample_id(timing.utc_ns, sequence),
             "timestamp": timing.to_dict(),
             "position": position,
             "zed_f9r": zed_fix if zed_fix is not None else {"available": False, "reason": "no_data"},
@@ -230,38 +250,43 @@ class SensorGateway:
             "neo_m8p_backup" if sample["position"]["source"] == "neo_m8p_backup" else "none"
         )
 
-        try:
-            record_id = self.store.store(
-                utc_ns=int(timing["utc_ns"]),
-                monotonic_ns=int(timing["monotonic_ns"]),
-                source=source,
-                payload=sample,
-                delivered=False,
-            )
-        except Exception:
-            LOGGER.exception("no se pudo guardar la muestra")
-            self.store_errors += 1
-            self.published += 1
-            return
-
-        self.published += 1
-
-        if not self._subscribers:
-            return
-
-        sent = await self._broadcast(sample)
-        if sent:
+        async with self._delivery_lock:
             try:
-                self.store.mark_delivered([record_id])
+                record_id = self.store.store(
+                    utc_ns=int(timing["utc_ns"]),
+                    monotonic_ns=int(timing["monotonic_ns"]),
+                    source=source,
+                    payload=sample,
+                    delivered=False,
+                )
             except Exception:
-                LOGGER.exception("no se pudo marcar la muestra como entregada")
+                LOGGER.exception("no se pudo guardar la muestra")
+                self.store_errors += 1
+                self.published += 1
+                return
 
-    async def _broadcast(self, sample: Dict[str, Any]) -> bool:
+            self.published += 1
+
+            if not self._subscribers:
+                return
+
+            sent = await self._broadcast(sample)
+            if sent:
+                try:
+                    self.store.mark_delivered([record_id])
+                except Exception:
+                    LOGGER.exception("no se pudo marcar la muestra como entregada")
+
+    async def _broadcast(
+        self, sample: Dict[str, Any], delivery_mode: str = "live"
+    ) -> bool:
         """Envía la muestra a todos los consumidores. True si salió alguno."""
 
         if not self._subscribers:
             return False
-        message = json.dumps(sample, separators=(",", ":"), default=str)
+        payload = normalize_sample(sample)
+        payload["delivery_mode"] = delivery_mode
+        message = json.dumps(payload, separators=(",", ":"), default=str)
         sent = False
         dead: List[WebSocket] = []
         for socket in list(self._subscribers):
@@ -285,21 +310,45 @@ class SensorGateway:
     def unsubscribe(self, socket: WebSocket) -> None:
         self._subscribers.discard(socket)
 
+    async def attach(self, socket: WebSocket) -> int:
+        """Reenvía pendientes y suscribe, todo bajo el mismo cerrojo.
+
+        Así el cliente recibe primero **todo** el replay y luego el flujo
+        vivo, sin intercalados ni duplicados. Las muestras que se guardan
+        mientras este cerrojo está tomado esperan a que termine el replay.
+        """
+
+        async with self._delivery_lock:
+            replayed = await self.replay_pending(socket)
+            self._subscribers.add(socket)
+        return replayed
+
     async def replay_pending(self, socket: WebSocket) -> int:
-        """Reenvía las muestras pendientes y las marca como entregadas."""
+        """Reenvía las pendientes en orden de inserción y las marca entregadas.
+
+        Solo marca las que se enviaron con éxito, de modo que un corte a mitad
+        de replay no pierde muestras: las no enviadas siguen pendientes.
+        """
 
         pending = self.store.pending(self.config.replay_limit)
         if not pending:
             return 0
+
+        sent_ids: List[int] = []
         for record in pending:
+            payload = normalize_sample(record.payload, fallback_sequence=record.id)
+            payload["delivery_mode"] = "replay"
             try:
                 await socket.send_text(
-                    json.dumps(record.payload, separators=(",", ":"), default=str)
+                    json.dumps(payload, separators=(",", ":"), default=str)
                 )
             except Exception:
-                return len(pending)
-        self.store.mark_delivered([record.id for record in pending])
-        return len(pending)
+                break
+            sent_ids.append(record.id)
+
+        if sent_ids:
+            self.store.mark_delivered(sent_ids)
+        return len(sent_ids)
 
     # ------------------------------------------------------------------
     # Estado
@@ -375,20 +424,78 @@ def create_app(config: Optional[GatewayConfig] = None) -> FastAPI:
 
     @application.get("/telemetry/latest")
     async def telemetry_latest():
-        payload = gateway.store.latest_payload()
-        if payload is None:
+        record = gateway.store.latest()
+        if record is None:
             return JSONResponse(
                 status_code=503,
                 content={"ok": False, "error": "no_samples", "message": "todavía no hay muestras"},
             )
-        return payload
+        return normalize_sample(record.payload, fallback_sequence=record.id)
+
+    @application.get("/telemetry/history")
+    async def telemetry_history(
+        from_ns: Optional[int] = Query(None, ge=0),
+        to_ns: Optional[int] = Query(None, ge=0),
+        limit: int = Query(500, ge=1, le=5000),
+        source: Optional[str] = None,
+    ):
+        if from_ns is not None and to_ns is not None and from_ns > to_ns:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "error": "invalid_range",
+                    "message": "from_ns no puede ser mayor que to_ns",
+                },
+            )
+        records = gateway.store.history(
+            from_ns=from_ns,
+            to_ns=to_ns,
+            limit=limit,
+            source=source,
+        )
+        items = [
+            normalize_sample(record.payload, fallback_sequence=record.id)
+            for record in records
+        ]
+        return {
+            "count": len(items),
+            "from_ns": from_ns,
+            "to_ns": to_ns,
+            "limit": limit,
+            "source": source,
+            "items": items,
+        }
+
+    @application.get("/storage/status")
+    async def storage_status():
+        return gateway.store.storage_status()
+
+    @application.get("/storage/pending")
+    async def storage_pending(limit: int = Query(500, ge=1, le=5000)):
+        records = gateway.store.pending(limit)
+        items = []
+        for record in records:
+            payload = normalize_sample(record.payload, fallback_sequence=record.id)
+            items.append(
+                {
+                    "id": record.id,
+                    "sample_id": payload.get("sample_id"),
+                    "utc_ns": record.utc_ns,
+                    "monotonic_ns": record.monotonic_ns,
+                    "source": record.source,
+                    "delivered": record.delivered,
+                    "created_at": record.created_at,
+                    "payload": payload,
+                }
+            )
+        return {"count": len(items), "limit": limit, "items": items}
 
     @application.websocket("/ws/telemetry")
     async def ws_telemetry(websocket: WebSocket):
         await websocket.accept()
-        await gateway.subscribe(websocket)
         try:
-            replayed = await gateway.replay_pending(websocket)
+            replayed = await gateway.attach(websocket)
             if replayed:
                 LOGGER.info("reenviadas %d muestras pendientes", replayed)
             while True:
