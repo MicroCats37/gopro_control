@@ -9,10 +9,10 @@ Servicio que corre en la Jetson AGX Orin.
 - retransmisión WebSocket de batería de cámaras
 - retransmisión WebSocket de sensores Raspberry vía NX
 - health check del Edge Gateway
+- recepción de media en streaming desde la NX (`PUT /api/v1/storage/media/{camera_id}/{filename}`)
 
 ## Funciones reservadas para siguientes etapas
 
-- almacenamiento definitivo de videos descargados
 - Media API central
 - extracción/fusión GPMF
 - sincronización temporal GNSS/video/IMU
@@ -28,3 +28,30 @@ uvicorn services.agx_core.app:app --host 0.0.0.0 --port 8000
 ```
 
 El frontend debe consumir esta API, no la API de la NX.
+
+## Almacenamiento de media
+
+La NX reenvía en streaming los archivos de la GoPro; la AGX los recibe
+chunk a chunk (nunca el MP4 completo en memoria), calcula su SHA256 y
+los deja en disco con un renombrado atómico: el archivo final solo
+aparece cuando está completo.
+
+```text
+PUT /api/v1/storage/media/{camera_id}/{filename}
+```
+
+La raíz de almacenamiento se define con `AGX_MEDIA_ROOT`:
+
+| valor | uso |
+| --- | --- |
+| `/data/gopro` | valor por defecto del código |
+| `/home/jetson/gopro_media` | valor real de esta AGX (`/data` es root-only, 0700) |
+
+Cada archivo queda en `<AGX_MEDIA_ROOT>/<camera_id>/<filename>`.
+
+El despliegue en esta AGX usa:
+
+```bash
+AGX_MEDIA_ROOT=/home/jetson/gopro_media \
+uvicorn services.agx_core.app:app --host 0.0.0.0 --port 8000
+```
