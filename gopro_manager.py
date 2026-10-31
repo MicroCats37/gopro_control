@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import os
+import re
 import shutil
 import time
 import httpx
@@ -27,6 +29,147 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 MEDIA_DIR = DATA_DIR / "media"
 GPMF_DIR = DATA_DIR / "gpmf"
+
+# =====================================================
+# NORMALIZACIÓN DE AJUSTES DE VIDEO
+# =====================================================
+#
+# La GoPro expone sus ajustes con identificadores numéricos (SettingId)
+# y valores enumerados (VideoResolution, FramesPerSecond, ...). La API
+# pública necesita nombres legibles y estables, y además necesita poder
+# reenviar esos mismos valores a configure_video() sin ambigüedad.
+
+# Nombre del enum de Open GoPro -> token canónico accepted por
+# configure_video().
+VIDEO_RESOLUTION_TOKENS = {
+    "NUM_1080": "1080",
+    "NUM_2_7K": "2.7k",
+    "NUM_4K": "4k",
+    "NUM_5K": "5k",
+    "NUM_5_3K": "5.3k",
+    "NUM_4K_4_3": "4k_4_3",
+    "NUM_2_7K_4_3": "2.7k_4_3",
+    "NUM_5_3K_4_3": "5.3k_4_3",
+    "NUM_5K_4_3": "5k_4_3",
+    "NUM_1440": "1440",
+    "NUM_720": "720",
+    "NUM_5_6K": "5.6k",
+    "NUM_8K": "8k",
+    "NUM_4K_8_7": "4k_8_7",
+    "NUM_5_3K_8_7": "5.3k_8_7",
+    "NUM_4K_21_9": "4k_21_9",
+    "NUM_5_3K_21_9": "5.3k_21_9",
+    "NUM_4K_1_1": "4k_1_1",
+    "NUM_900": "900",
+    "NUM_4K_SPH": "4k_sph",
+}
+
+# Path relativo dentro del namespace DCIM de la GoPro.
+# Solo se admiten caracteres seguros: nada de espacios, barras
+# invertidas ni rutas absolutas.
+MEDIA_PATH_PATTERN = re.compile(r"^[A-Za-z0-9._\-/]+$")
+
+# Base de la API Core en la AGX. La NX solo la usa para transferir
+# media; no debe convertirse en un almacén de vídeo.
+DEFAULT_AGX_CORE_BASE = "http://10.42.0.1:8000"
+
+
+def _raw_setting_name(value):
+    """Nombre del enum de Open GoPro dentro de un valor crudo."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return value.get("name")
+    if isinstance(value, Enum):
+        return value.name
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def _raw_setting_value(value):
+    """Valor numérico/crudo de un ajuste de la GoPro."""
+    if isinstance(value, dict):
+        return value.get("value")
+    if isinstance(value, Enum):
+        return value.value
+    return value
+
+
+def _resolution_token(name):
+    """Nombre del enum de resolución -> token canónico ('4k', '2.7k')."""
+    if not name:
+        return None
+    if name in VIDEO_RESOLUTION_TOKENS:
+        return VIDEO_RESOLUTION_TOKENS[name]
+    token = name.removeprefix("NUM_").lower()
+    match = re.fullmatch(r"(\d+)_(\d+)k", token)
+    if match:
+        return f"{match.group(1)}.{match.group(2)}k"
+    return token
+
+
+def _resolution_display(token):
+    """Token canónico -> forma legible ('4k' -> '4K', '2.7k' -> '2.7K')."""
+    if token and token.endswith("k"):
+        return token[:-1] + "K"
+    return token
+
+
+def _fps_value(name):
+    """Nombre del enum de FPS ('NUM_120_0') -> 120."""
+    if not name:
+        return None
+    token = name.removeprefix("NUM_")
+    head = token.split("_")[0]
+    try:
+        return int(head)
+    except ValueError:
+        return None
+
+
+def _bool_value(value):
+    """Convierte un ajuste booleano de la GoPro a bool o None."""
+    raw = _raw_setting_value(value)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    truthy = {"ON", "TRUE", "1", "ENABLE", "ENABLED"}
+    if isinstance(raw, str):
+        return raw.strip().upper() in truthy
+    name = _raw_setting_name(value)
+    if name:
+        return name.strip().upper() in truthy
+    return None
+
+
+def _epoch_to_iso(value):
+    """Epoch en segundos -> ISO-8601 UTC (o None si no es válido)."""
+    try:
+        return datetime.fromtimestamp(
+            int(value),
+            tz=timezone.utc,
+        ).isoformat()
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
+def _to_int(value):
+    """Convierte a int tolerando strings numéricos (o None)."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_float(value):
+    """Convierte a float tolerando strings numéricos (o None)."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
 
 class GoProManager:
 
@@ -299,7 +442,15 @@ class GoProManager:
         lens: str,
         hypersmooth: str,
         gps: bool,
+        only: set[str] | None = None,
     ):
+        """Aplica la configuración de video en la GoPro.
+
+        `only` permite limitar la escritura a un subconjunto de
+        ajustes ('resolution', 'fps', 'lens', 'hypersmooth', 'gps').
+        Por defecto (None) se escriben todos, que es el
+        comportamiento histórico de este método.
+        """
 
         async with self.lock:
 
@@ -309,6 +460,9 @@ class GoProManager:
                 raise RuntimeError(
                     "No se puede cambiar la configuración mientras graba"
                 )
+
+            def _applies(field: str) -> bool:
+                return only is None or field in only
 
             # -------------------------------------------------
             # TABLAS DE CONVERSIÓN
@@ -342,35 +496,51 @@ class GoProManager:
                 "low": Hypersmooth.LOW,
                 "high": Hypersmooth.HIGH,
                 "boost": Hypersmooth.BOOST,
+                "standard": Hypersmooth.STANDARD,
+                "auto_boost": Hypersmooth.AUTO_BOOST,
             }
 
             # -------------------------------------------------
             # VALIDACIÓN LOCAL
             # -------------------------------------------------
+            #
+            # Solo se validan los ajustes que realmente se van a
+            # escribir. Con `only` restringido, el resto de campos
+            # puede venir sin valor de la cámara.
 
-            resolution = resolution.lower()
-            lens = lens.lower()
-            hypersmooth = hypersmooth.lower()
+            if _applies("resolution"):
 
-            if resolution not in resolutions:
-                raise ValueError(
-                    f"Resolución no soportada por API: {resolution}"
-                )
+                resolution = resolution.lower()
 
-            if fps not in frame_rates:
-                raise ValueError(
-                    f"FPS no soportado por API: {fps}"
-                )
+                if resolution not in resolutions:
+                    raise ValueError(
+                        f"Resolución no soportada por API: {resolution}"
+                    )
 
-            if lens not in lenses:
-                raise ValueError(
-                    f"Lente no válido: {lens}"
-                )
+            if _applies("fps"):
 
-            if hypersmooth not in hypersmooth_modes:
-                raise ValueError(
-                    f"HyperSmooth no válido: {hypersmooth}"
-                )
+                if fps not in frame_rates:
+                    raise ValueError(
+                        f"FPS no soportado por API: {fps}"
+                    )
+
+            if _applies("lens"):
+
+                lens = lens.lower()
+
+                if lens not in lenses:
+                    raise ValueError(
+                        f"Lente no válido: {lens}"
+                    )
+
+            if _applies("hypersmooth"):
+
+                hypersmooth = hypersmooth.lower()
+
+                if hypersmooth not in hypersmooth_modes:
+                    raise ValueError(
+                        f"HyperSmooth no válido: {hypersmooth}"
+                    )
 
             # =================================================
             # PONER CÁMARA EN VIDEO
@@ -395,101 +565,111 @@ class GoProManager:
             # RESOLUCIÓN
             # =================================================
 
-            response = (
-                await self.gopro.http_setting.video_resolution.set(
-                    resolutions[resolution]
-                )
-            )
+            if _applies("resolution"):
 
-            resultados["resolution"] = str(response.status)
-
-            if not response.ok:
-                raise RuntimeError(
-                    f"Error configurando resolución: {response.status}"
+                response = (
+                    await self.gopro.http_setting.video_resolution.set(
+                        resolutions[resolution]
+                    )
                 )
 
-            await asyncio.sleep(0.5)
+                resultados["resolution"] = str(response.status)
+
+                if not response.ok:
+                    raise RuntimeError(
+                        f"Error configurando resolución: {response.status}"
+                    )
+
+                await asyncio.sleep(0.5)
 
             # =================================================
             # FPS
             # =================================================
 
-            response = (
-                await self.gopro.http_setting.frames_per_second.set(
-                    frame_rates[fps]
-                )
-            )
+            if _applies("fps"):
 
-            resultados["fps"] = str(response.status)
-
-            if not response.ok:
-                raise RuntimeError(
-                    f"Error configurando FPS: {response.status}. "
-                    "La combinación resolución/FPS puede no ser válida."
+                response = (
+                    await self.gopro.http_setting.frames_per_second.set(
+                        frame_rates[fps]
+                    )
                 )
 
-            await asyncio.sleep(0.5)
+                resultados["fps"] = str(response.status)
+
+                if not response.ok:
+                    raise RuntimeError(
+                        f"Error configurando FPS: {response.status}. "
+                        "La combinación resolución/FPS puede no ser válida."
+                    )
+
+                await asyncio.sleep(0.5)
 
             # =================================================
             # LENTE
             # =================================================
 
-            response = (
-                await self.gopro.http_setting.video_lens.set(
-                    lenses[lens]
-                )
-            )
+            if _applies("lens"):
 
-            resultados["lens"] = str(response.status)
-
-            if not response.ok:
-                raise RuntimeError(
-                    f"Error configurando lente: {response.status}"
+                response = (
+                    await self.gopro.http_setting.video_lens.set(
+                        lenses[lens]
+                    )
                 )
 
-            await asyncio.sleep(0.5)
+                resultados["lens"] = str(response.status)
+
+                if not response.ok:
+                    raise RuntimeError(
+                        f"Error configurando lente: {response.status}"
+                    )
+
+                await asyncio.sleep(0.5)
 
             # =================================================
             # HYPERSMOOTH
             # =================================================
 
-            response = (
-                await self.gopro.http_setting.hypersmooth.set(
-                    hypersmooth_modes[hypersmooth]
-                )
-            )
+            if _applies("hypersmooth"):
 
-            resultados["hypersmooth"] = str(response.status)
-
-            if not response.ok:
-                raise RuntimeError(
-                    f"Error configurando HyperSmooth: {response.status}"
+                response = (
+                    await self.gopro.http_setting.hypersmooth.set(
+                        hypersmooth_modes[hypersmooth]
+                    )
                 )
 
-            await asyncio.sleep(0.5)
+                resultados["hypersmooth"] = str(response.status)
+
+                if not response.ok:
+                    raise RuntimeError(
+                        f"Error configurando HyperSmooth: {response.status}"
+                    )
+
+                await asyncio.sleep(0.5)
 
             # =================================================
             # GPS
             # =================================================
 
-            gps_value = (
-                Gps.ON
-                if gps
-                else Gps.OFF
-            )
+            if _applies("gps"):
 
-            response = (
-                await self.gopro.http_setting.gps.set(
-                    gps_value
+                gps_value = (
+                    Gps.ON
+                    if gps
+                    else Gps.OFF
                 )
-            )
 
-            resultados["gps"] = str(response.status)
-
-            if not response.ok:
-                raise RuntimeError(
-                    f"Error configurando GPS: {response.status}"
+                response = (
+                    await self.gopro.http_setting.gps.set(
+                        gps_value
+                    )
                 )
+
+                resultados["gps"] = str(response.status)
+
+                if not response.ok:
+                    raise RuntimeError(
+                        f"Error configurando GPS: {response.status}"
+                    )
 
             # Configuración almacenada localmente
             self.video_config = {
@@ -506,6 +686,263 @@ class GoProManager:
                 "config": self.video_config,
                 "results": resultados,
             }
+
+    # =====================================================
+    # CONFIGURACIÓN DE VIDEO - LECTURA NORMALIZADA
+    # =====================================================
+
+    # Valores que esta API sabe escribir en la GoPro.
+    SUPPORTED_RESOLUTIONS = ("1080", "2.7k", "4k", "5k", "5.3k")
+    SUPPORTED_FPS = (24, 30, 60, 120, 240)
+    SUPPORTED_LENSES = ("wide", "linear", "narrow", "superview")
+    SUPPORTED_HYPERSMOOTH = (
+        "off",
+        "low",
+        "high",
+        "boost",
+        "standard",
+        "auto_boost",
+    )
+
+    def _normalize_video_settings(self, config: dict) -> dict:
+        """Convierte la respuesta cruda de la GoPro en campos legibles."""
+
+        video = (config or {}).get("video") or {}
+
+        resolution = _resolution_token(
+            _raw_setting_name(video.get("resolution"))
+        )
+
+        lens_name = _raw_setting_name(video.get("lens"))
+        hypersmooth_name = _raw_setting_name(video.get("hypersmooth"))
+        aspect_name = _raw_setting_name(video.get("aspect_ratio"))
+
+        canonical = {
+            "resolution": resolution,
+            "fps": _fps_value(
+                _raw_setting_name(video.get("fps"))
+            ),
+            "lens": lens_name.lower() if lens_name else None,
+            "hypersmooth": (
+                hypersmooth_name.lower() if hypersmooth_name else None
+            ),
+            "gps": _bool_value(video.get("gps")),
+        }
+
+        return {
+            "resolution": _resolution_display(resolution),
+            "fps": canonical["fps"],
+            "lens": canonical["lens"],
+            "hypersmooth": canonical["hypersmooth"],
+            "gps": canonical["gps"],
+            "aspect_ratio": aspect_name.lower() if aspect_name else None,
+            "canonical": canonical,
+            "raw": video,
+            "setting_ids": {
+                "resolution": int(SettingId.VIDEO_RESOLUTION),
+                "fps": int(SettingId.FRAMES_PER_SECOND),
+                "lens": int(SettingId.VIDEO_LENS),
+                "hypersmooth": int(SettingId.HYPERSMOOTH),
+                "gps": int(SettingId.GPS),
+                "aspect_ratio": int(SettingId.VIDEO_ASPECT_RATIO),
+            },
+        }
+
+    @staticmethod
+    def _display_video_settings(canonical: dict) -> dict:
+        """Forma legible de un conjunto canónico de ajustes."""
+        return {
+            "resolution": _resolution_display(canonical.get("resolution")),
+            "fps": canonical.get("fps"),
+            "lens": canonical.get("lens"),
+            "hypersmooth": canonical.get("hypersmooth"),
+            "gps": canonical.get("gps"),
+        }
+
+    def _canonical_video_settings(self, values: dict) -> dict:
+        """Valida y normaliza los ajustes solicitados por el cliente.
+
+        Lanza ValueError con un mensaje explícito cuando un valor no
+        es válido para esta API.
+        """
+
+        canonical: dict = {}
+
+        if "resolution" in values:
+            token = str(values["resolution"]).strip().lower()
+            if token not in self.SUPPORTED_RESOLUTIONS:
+                raise ValueError(
+                    f"Resolución no soportada: {values['resolution']}. "
+                    f"Soportadas: "
+                    f"{', '.join(self.SUPPORTED_RESOLUTIONS)}"
+                )
+            canonical["resolution"] = token
+
+        if "fps" in values:
+            fps = _to_int(values["fps"])
+            if fps is None or fps not in self.SUPPORTED_FPS:
+                raise ValueError(
+                    f"FPS no soportado: {values['fps']}. "
+                    f"Soportados: "
+                    f"{', '.join(str(f) for f in self.SUPPORTED_FPS)}"
+                )
+            canonical["fps"] = fps
+
+        if "lens" in values:
+            lens = str(values["lens"]).strip().lower()
+            if lens not in self.SUPPORTED_LENSES:
+                raise ValueError(
+                    f"Lente no válida: {values['lens']}. "
+                    f"Soportadas: "
+                    f"{', '.join(self.SUPPORTED_LENSES)}"
+                )
+            canonical["lens"] = lens
+
+        if "hypersmooth" in values:
+            hypersmooth = str(values["hypersmooth"]).strip().lower()
+            if hypersmooth not in self.SUPPORTED_HYPERSMOOTH:
+                raise ValueError(
+                    f"HyperSmooth no válido: {values['hypersmooth']}. "
+                    f"Soportados: "
+                    f"{', '.join(self.SUPPORTED_HYPERSMOOTH)}"
+                )
+            canonical["hypersmooth"] = hypersmooth
+
+        if "gps" in values:
+            value = values["gps"]
+            if isinstance(value, bool):
+                canonical["gps"] = value
+            else:
+                text = str(value).strip().lower()
+                if text in {"true", "on", "1", "yes"}:
+                    canonical["gps"] = True
+                elif text in {"false", "off", "0", "no"}:
+                    canonical["gps"] = False
+                else:
+                    raise ValueError(
+                        f"GPS inválido: {values['gps']}. "
+                        "Se espera un booleano."
+                    )
+
+        return canonical
+
+    async def get_video_settings(self) -> dict:
+        """Configuración de video real de la cámara, normalizada."""
+
+        config = await self.get_current_video_config()
+
+        normalized = self._normalize_video_settings(config)
+        normalized.pop("canonical", None)
+
+        return {
+            "ok": True,
+            "camera_id": getattr(self, "camera_id", None),
+            "camera_ip": self.camera_ip,
+            **normalized,
+            "status": (config or {}).get("status"),
+        }
+
+    async def apply_video_settings(self, updates: dict) -> dict:
+        """Aplica un cambio parcial de configuración de video.
+
+        Los campos ausentes se heredan del estado real de la cámara.
+        Después de escribir se vuelve a leer la configuración: el
+        valor aplicado por la GoPro es la verdad, no lo solicitado.
+        """
+
+        allowed = {
+            "resolution",
+            "fps",
+            "lens",
+            "hypersmooth",
+            "gps",
+        }
+
+        unknown = sorted(set(updates) - allowed)
+
+        if unknown:
+            raise ValueError(
+                f"Campos de video no soportados: "
+                f"{', '.join(unknown)}. "
+                f"Admitidos: {', '.join(sorted(allowed))}"
+            )
+
+        requested = {
+            key: value
+            for key, value in updates.items()
+            if value is not None
+        }
+
+        canonical_requested = self._canonical_video_settings(requested)
+
+        current_config = await self.get_current_video_config()
+        current = self._normalize_video_settings(current_config)["canonical"]
+
+        merged = dict(current)
+        merged.update(canonical_requested)
+
+        changed = {
+            key for key, value in merged.items()
+            if value != current.get(key)
+        }
+
+        results: dict = {}
+
+        if changed:
+            outcome = await self.configure_video(
+                resolution=merged["resolution"],
+                fps=merged["fps"],
+                lens=merged["lens"],
+                hypersmooth=merged["hypersmooth"],
+                gps=merged["gps"],
+                only=changed,
+            )
+
+            results = outcome.get("results") or {}
+
+            # Un status distinto de SUCCESS significa que la GoPro no
+            # confirmó la escritura: no se da por buena la operación.
+            not_confirmed = {
+                key: value
+                for key, value in results.items()
+                if value != "ErrorCode.SUCCESS"
+            }
+
+            if not_confirmed:
+                raise RuntimeError(
+                    "La GoPro no confirmó la configuración: "
+                    + ", ".join(
+                        f"{key}={value}"
+                        for key, value in not_confirmed.items()
+                    )
+                )
+
+            # Releemos el estado real de la cámara.
+            current_config = await self.get_current_video_config()
+
+        applied = self._normalize_video_settings(current_config)
+        applied_canonical = applied["canonical"]
+        applied.pop("canonical", None)
+
+        mismatches = {
+            key: {
+                "requested": canonical_requested[key],
+                "applied": applied_canonical.get(key),
+            }
+            for key in canonical_requested
+            if applied_canonical.get(key) != canonical_requested[key]
+        }
+
+        return {
+            "ok": True,
+            "camera_id": getattr(self, "camera_id", None),
+            "requested": self._display_video_settings(canonical_requested),
+            "previous": self._display_video_settings(current),
+            "changed": sorted(changed),
+            "applied": applied,
+            "mismatches": mismatches,
+            "results": results,
+        }
             
     # =========================================================
     # RECONEXIÓN INTERNA DEL CANAL DE CONTROL GOPRO
@@ -1474,7 +1911,584 @@ class GoProManager:
         await asyncio.sleep(0.5)
 
         return True
-    
+
+    # =====================================================
+    # MEDIA - VALIDACIÓN DE PATH
+    # =====================================================
+
+    @staticmethod
+    def validate_media_path(camera_file: str) -> str:
+        """Valida un path relativo dentro del namespace DCIM de la GoPro.
+
+        Rechaza rutas absolutas, traversal ('..'), barras invertidas y
+        cualquier carácter fuera del juego seguro. Devuelve el path
+        normalizado.
+        """
+
+        if not isinstance(camera_file, str):
+            raise ValueError(
+                "El path de media debe ser una cadena de texto"
+            )
+
+        candidate = camera_file.strip()
+
+        if not candidate:
+            raise ValueError(
+                "El path de media no puede estar vacío"
+            )
+
+        if candidate.startswith("/") or candidate.startswith("\\"):
+            raise ValueError(
+                "El path de media debe ser relativo al namespace DCIM "
+                "de la cámara"
+            )
+
+        if "\\" in candidate:
+            raise ValueError(
+                "El path de media no puede contener barras invertidas"
+            )
+
+        if not MEDIA_PATH_PATTERN.fullmatch(candidate):
+            raise ValueError(
+                "El path de media contiene caracteres no permitidos: "
+                f"{candidate}"
+            )
+
+        parts = [part for part in candidate.split("/") if part]
+
+        if not parts:
+            raise ValueError(
+                "El path de media no puede estar vacío"
+            )
+
+        for part in parts:
+            if part in (".", ".."):
+                raise ValueError(
+                    "El path de media no puede contener segmentos de "
+                    "navegación ('.' o '..')"
+                )
+
+        if len(parts) > 4:
+            raise ValueError(
+                "El path de media es demasiado profundo para el "
+                "namespace DCIM"
+            )
+
+        return "/".join(parts)
+
+    # =====================================================
+    # MEDIA - NORMALIZACIÓN
+    # =====================================================
+
+    def _media_download_url(self, path: str) -> str | None:
+        """URL pública del archivo en el servidor de medios de la GoPro."""
+        if not path or self.camera_ip is None:
+            return None
+        return (
+            f"http://{self.camera_ip}:8080"
+            f"/videos/DCIM/{quote(path, safe='/')}"
+        )
+
+    def _normalize_media_item(self, item: dict) -> dict:
+        """Normaliza una entrada del listado de media de la GoPro."""
+
+        path = item.get("filename") or item.get("path") or ""
+
+        directory = item.get("directory")
+
+        if not directory and path:
+            directory = Path(path).parent.as_posix()
+            if directory == ".":
+                directory = ""
+
+        name = item.get("name") or (
+            path.rsplit("/", 1)[-1] if path else ""
+        )
+
+        size = _to_int(item.get("size_bytes")) or 0
+
+        created = item.get("creation_timestamp")
+        modified = item.get("modified_timestamp")
+
+        return {
+            "path": path,
+            "directory": directory,
+            "name": name,
+            "type": item.get("type"),
+            "size_bytes": size,
+            "size_mb": round(size / 1024 / 1024, 2),
+            "created_at": _epoch_to_iso(created),
+            "modified_at": _epoch_to_iso(modified),
+            "creation_timestamp": created,
+            "modified_timestamp": modified,
+            "download_url": self._media_download_url(path),
+        }
+
+    @staticmethod
+    def _normalize_media_metadata(metadata: dict) -> dict:
+        """Normaliza la metadata de un archivo de media.
+
+        Acepta tanto el volcado del modelo de Open GoPro (nombres
+        largos) como el JSON crudo de la GoPro (nombres cortos).
+        """
+
+        metadata = metadata or {}
+
+        def pick(long_key: str, short_key: str):
+            value = metadata.get(long_key)
+            if value is None:
+                value = metadata.get(short_key)
+            return value
+
+        duration = _to_float(pick("duration", "dur"))
+        fps = _to_float(pick("frame_rate", "fps"))
+        width = _to_int(pick("width", "w"))
+        height = _to_int(pick("height", "h"))
+        size = _to_int(pick("file_size", "s"))
+
+        avc_profile = pick("avc_profile", "avc_profile")
+        avc_level = pick("avc_level", "profile")
+        content_type = pick("content_type", "ct")
+
+        codec = None
+
+        if avc_profile or avc_level:
+            codec = "H.264"
+
+        return {
+            "size_bytes": size,
+            "duration": duration,
+            "width": width,
+            "height": height,
+            "fps": fps,
+            "codec": codec,
+            "codec_profile": avc_profile,
+            "codec_level": avc_level,
+            "content_type": content_type,
+            "created_at": _epoch_to_iso(pick("creation_timestamp", "cre")),
+            "gumi": pick("gumi", "gumi"),
+        }
+
+    # =====================================================
+    # MEDIA - LISTADO / ÚLTIMO / INFO
+    # =====================================================
+
+    async def list_media_items(self, media_type: str = "all") -> dict:
+        """Listado de media de la cámara, normalizado."""
+
+        result = await self.list_media(media_type=media_type)
+
+        items = [
+            self._normalize_media_item(item)
+            for item in (result.get("files") or [])
+        ]
+
+        return {
+            "ok": True,
+            "camera_id": getattr(self, "camera_id", None),
+            "camera_ip": result.get("camera_ip"),
+            "count": len(items),
+            "videos": sum(
+                item["type"] == "video" for item in items
+            ),
+            "photos": sum(
+                item["type"] == "photo" for item in items
+            ),
+            "items": items,
+        }
+
+    async def get_latest_media_item(
+        self,
+        media_type: str = "video",
+    ) -> dict:
+        """Último archivo de media de la cámara, normalizado."""
+
+        latest = await self.get_latest_media(media_type=media_type)
+
+        item = self._normalize_media_item(latest)
+
+        return {
+            "ok": True,
+            "camera_id": getattr(self, "camera_id", None),
+            "camera_ip": self.camera_ip,
+            "count": 1,
+            "item": item,
+            "items": [item],
+        }
+
+    async def get_media_info(self, camera_file: str) -> dict:
+        """Metadata de un archivo de media de la cámara."""
+
+        path = self.validate_media_path(camera_file)
+
+        try:
+            result = await self.get_media_metadata(path)
+            metadata = result.get("metadata") or {}
+        except Exception:
+            # El Media API de la GoPro no siempre responde mientras la
+            # sesión CONTROL está abierta: reintentamos en modo MEDIA.
+            async with self.lock:
+                restore_control = (
+                    await self._enter_media_mode_unlocked()
+                )
+                try:
+                    result = await self._get_media_metadata_http(path)
+                    metadata = result.get("metadata") or {}
+                finally:
+                    if restore_control:
+                        await self._restore_control_unlocked(True)
+
+        normalized = self._normalize_media_metadata(metadata)
+
+        return {
+            "ok": True,
+            "camera_id": getattr(self, "camera_id", None),
+            "camera_ip": self.camera_ip,
+            "path": path,
+            "name": Path(path).name,
+            **normalized,
+            "raw": metadata,
+        }
+
+    async def _get_media_metadata_http(self, camera_file: str) -> dict:
+        """Metadata via Media API HTTP (modo MEDIA)."""
+
+        url = f"{self._camera_base_url()}/gopro/media/info"
+
+        timeout = httpx.Timeout(
+            connect=5.0,
+            read=20.0,
+            write=20.0,
+            pool=5.0,
+        )
+
+        async with httpx.AsyncClient(timeout=timeout) as client:
+
+            response = await client.get(
+                url,
+                params={"path": camera_file},
+            )
+
+            if response.status_code != 200:
+                raise RuntimeError(
+                    f"GoPro respondió HTTP "
+                    f"{response.status_code}: {response.text}"
+                )
+
+            data = response.json()
+
+        if not isinstance(data, dict) or not data:
+            raise RuntimeError(
+                f"La GoPro no devolvió metadata para {camera_file}"
+            )
+
+        return {
+            "ok": True,
+            "camera_file": camera_file,
+            "metadata": data,
+        }
+
+    # =====================================================
+    # MEDIA - BORRADO DE UN ARCHIVO
+    # =====================================================
+
+    async def _delete_media_http(self, camera_file: str) -> dict:
+        """Borra un archivo vía Media API HTTP (modo MEDIA)."""
+
+        url = f"{self._camera_base_url()}/gopro/media/delete/file"
+
+        timeout = httpx.Timeout(
+            connect=5.0,
+            read=30.0,
+            write=30.0,
+            pool=5.0,
+        )
+
+        async with httpx.AsyncClient(timeout=timeout) as client:
+
+            response = await client.get(
+                url,
+                params={"path": camera_file},
+            )
+
+            if response.status_code != 200:
+                raise RuntimeError(
+                    f"GoPro respondió HTTP "
+                    f"{response.status_code}: {response.text}"
+                )
+
+            data = response.json()
+
+        status = None
+
+        if isinstance(data, dict):
+            status = data.get("status")
+
+        return {
+            "ok": True,
+            "camera_file": camera_file,
+            "status": status,
+        }
+
+    async def _media_path_exists_unlocked(self, path: str) -> bool:
+        """Comprueba si un archivo sigue en la lista (modo MEDIA)."""
+
+        restore_control = await self._enter_media_mode_unlocked()
+
+        try:
+            result = await self._list_media_http(media_type="all")
+        finally:
+            if restore_control:
+                await self._restore_control_unlocked(True)
+
+        return any(
+            item.get("filename") == path
+            for item in (result.get("files") or [])
+        )
+
+    async def delete_media_file(self, camera_file: str) -> dict:
+        """Borra UN archivo de la cámara. Nunca borra todo.
+
+        Usa el comando delete_file de Open GoPro y, si la cámara no lo
+        acepta por la sesión CONTROL, recurre al Media API HTTP en modo
+        MEDIA. Al final verifica que el archivo ya no exista.
+        """
+
+        path = self.validate_media_path(camera_file)
+
+        async with self.lock:
+
+            self._check_connection()
+
+            attempts: list[dict] = []
+            deleted = False
+
+            # -------------------------------------------------
+            # Intento 1: comando Open GoPro sobre la sesión CONTROL
+            # -------------------------------------------------
+
+            try:
+                response = (
+                    await self.gopro.http_command.delete_file(
+                        path=path
+                    )
+                )
+
+                status = str(response.status)
+
+                attempts.append(
+                    {
+                        "method": "open_gopro.delete_file",
+                        "status": status,
+                        "ok": bool(response.ok),
+                    }
+                )
+
+                deleted = (
+                    bool(response.ok) and status == "ErrorCode.SUCCESS"
+                )
+
+            except Exception as exc:
+                attempts.append(
+                    {
+                        "method": "open_gopro.delete_file",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+
+            # -------------------------------------------------
+            # Intento 2: Media API HTTP en modo MEDIA
+            # -------------------------------------------------
+
+            if not deleted:
+
+                restore_control = (
+                    await self._enter_media_mode_unlocked()
+                )
+
+                try:
+                    result = await self._delete_media_http(path)
+
+                    attempts.append(
+                        {
+                            "method": "http_media_api",
+                            "status": result.get("status"),
+                        }
+                    )
+
+                    deleted = True
+
+                finally:
+                    if restore_control:
+                        await self._restore_control_unlocked(True)
+
+            if not deleted:
+                raise RuntimeError(
+                    f"No se pudo borrar {path} en la GoPro"
+                )
+
+            # -------------------------------------------------
+            # Verificación: el archivo ya no debe existir
+            # -------------------------------------------------
+
+            if await self._media_path_exists_unlocked(path):
+                raise RuntimeError(
+                    f"La GoPro sigue reportando {path} tras el borrado"
+                )
+
+            return {
+                "ok": True,
+                "camera_id": getattr(self, "camera_id", None),
+                "path": path,
+                "deleted": True,
+                "attempts": attempts,
+            }
+
+    # =====================================================
+    # MEDIA - TRANSFERENCIA EN STREAM A LA AGX
+    # =====================================================
+
+    async def transfer_media_to_agx(
+        self,
+        camera_id: str,
+        camera_file: str,
+        agx_base: str | None = None,
+        chunk_size: int = 64 * 1024,
+    ) -> dict:
+        """Transfiere un archivo GoPro -> NX -> AGX sin copiarlo en la NX.
+
+        La NX no escribe el MP4 en disco: lee el archivo del servidor
+        de medios de la GoPro por USB y reenvía cada chunk a la API Core
+        de la AGX. El archivo original nunca se borra automáticamente.
+        """
+
+        path = self.validate_media_path(camera_file)
+        filename = Path(path).name
+
+        base = (
+            agx_base
+            or os.getenv("AGX_CORE_BASE", DEFAULT_AGX_CORE_BASE)
+        ).rstrip("/")
+
+        digest = hashlib.sha256()
+        counter = {"bytes": 0}
+
+        async with self.lock:
+
+            self._check_connection()
+
+            if self.recording:
+                raise RuntimeError(
+                    "No se puede transferir mientras la GoPro está grabando"
+                )
+
+            if self.streaming:
+                raise RuntimeError(
+                    "No se puede transferir mientras STREAM está activo"
+                )
+
+            source_url = (
+                f"{self._camera_base_url()}"
+                f"/videos/DCIM/{quote(path, safe='/')}"
+            )
+
+            destination_url = (
+                f"{base}/api/v1/storage/media"
+                f"/{quote(camera_id, safe='')}"
+                f"/{quote(filename, safe='')}"
+            )
+
+            async def stream_chunks():
+                """Lee la GoPro y emite los chunks hacia la AGX."""
+
+                source_timeout = httpx.Timeout(
+                    connect=10.0,
+                    read=120.0,
+                    write=120.0,
+                    pool=10.0,
+                )
+
+                async with httpx.AsyncClient(
+                    timeout=source_timeout,
+                    follow_redirects=True,
+                ) as client:
+
+                    async with client.stream(
+                        "GET",
+                        source_url,
+                    ) as response:
+
+                        response.raise_for_status()
+
+                        async for chunk in response.aiter_bytes(
+                            chunk_size
+                        ):
+                            digest.update(chunk)
+                            counter["bytes"] += len(chunk)
+                            yield chunk
+
+            restore_control = await self._enter_media_mode_unlocked()
+
+            try:
+                destination_timeout = httpx.Timeout(
+                    connect=10.0,
+                    read=300.0,
+                    write=300.0,
+                    pool=10.0,
+                )
+
+                started = time.monotonic()
+
+                async with httpx.AsyncClient(
+                    timeout=destination_timeout,
+                ) as client:
+
+                    response = await client.put(
+                        destination_url,
+                        content=stream_chunks(),
+                        headers={
+                            "Content-Type": "application/octet-stream",
+                        },
+                    )
+
+                elapsed = time.monotonic() - started
+
+                if response.status_code >= 400:
+                    raise RuntimeError(
+                        f"La AGX respondió HTTP "
+                        f"{response.status_code}: "
+                        f"{response.text[:500]}"
+                    )
+
+                try:
+                    agx_payload = response.json()
+                except Exception:
+                    agx_payload = {"raw": response.text[:500]}
+
+            finally:
+                if restore_control:
+                    await self._restore_control_unlocked(True)
+
+        source_size = counter["bytes"]
+        source_sha256 = digest.hexdigest()
+
+        return {
+            "ok": True,
+            "camera_id": camera_id,
+            "path": path,
+            "filename": filename,
+            "source": source_url,
+            "destination": destination_url,
+            "source_sha256": source_sha256,
+            "source_size_bytes": source_size,
+            "duration_s": round(elapsed, 3),
+            "bytes_per_second": (
+                round(source_size / elapsed, 2) if elapsed > 0 else None
+            ),
+            "agx": agx_payload,
+        }
+
+
     # =====================================================
     # DESCARGAR ÚLTIMO MEDIO
     # =====================================================

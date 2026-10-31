@@ -1,9 +1,30 @@
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+import hashlib
+import os
+import re
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 import httpx
 
 from services.agx_core.nx_client import NXGatewayClient
 
 nx = NXGatewayClient()
+
+# Raíz de almacenamiento de media en la AGX.
+# "/data" es root-only en esta AGX, así que el valor real de despliegue
+# se define con la variable de entorno AGX_MEDIA_ROOT.
+DEFAULT_MEDIA_ROOT = "/data/gopro"
+
+CAMERA_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,255}$")
+
+
+def media_root() -> Path:
+    """Raíz de media configurable de la AGX."""
+    return Path(
+        os.getenv("AGX_MEDIA_ROOT", DEFAULT_MEDIA_ROOT)
+    ).expanduser()
+
 
 app = FastAPI(
     title="AGX Core API",
@@ -121,6 +142,84 @@ async def camera_stream_stop(camera_id: str):
 @app.get("/api/v1/cameras/{camera_id}/stream/status")
 async def camera_stream_status(camera_id: str):
     return await _proxy("GET", f"/api/v1/cameras/{camera_id}/stream/status")
+
+
+# ---------------------------------------------------------------------------
+# Almacenamiento de media: la NX reenvía en streaming los archivos de la
+# GoPro. La AGX los recibe chunk a chunk y los deja en disco de forma
+# atómica, sin nunca cargar el MP4 completo en memoria.
+# ---------------------------------------------------------------------------
+
+@app.put("/api/v1/storage/media/{camera_id}/{filename}")
+async def receive_media(
+    camera_id: str,
+    filename: str,
+    request: Request,
+):
+    if not CAMERA_ID_PATTERN.fullmatch(camera_id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"camera_id inválido: {camera_id}",
+        )
+
+    if (
+        not FILENAME_PATTERN.fullmatch(filename)
+        or filename in (".", "..")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"filename inválido: {filename}",
+        )
+
+    root = media_root()
+    destination_dir = root / camera_id
+
+    try:
+        destination_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                f"No se pudo preparar el directorio de destino "
+                f"{destination_dir}: {exc}"
+            ),
+        ) from exc
+
+    final_path = destination_dir / filename
+    partial_path = destination_dir / f"{filename}.part"
+
+    digest = hashlib.sha256()
+    size_bytes = 0
+
+    try:
+        with open(partial_path, "wb") as handle:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                digest.update(chunk)
+                size_bytes += len(chunk)
+                handle.write(chunk)
+
+        # Renombrado atómico: el archivo final solo existe completo.
+        os.replace(partial_path, final_path)
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        partial_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Fallo al recibir el media: {type(exc).__name__}: {exc}",
+        ) from exc
+
+    return {
+        "ok": True,
+        "camera_id": camera_id,
+        "filename": filename,
+        "path": str(final_path),
+        "size_bytes": size_bytes,
+        "sha256": digest.hexdigest(),
+    }
 
 
 # ---------------------------------------------------------------------------
