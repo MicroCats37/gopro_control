@@ -28,6 +28,7 @@ from pathlib import Path
 
 import httpx
 
+from gopro_api.controller import CameraController
 from gopro_manager import GoProManager
 
 
@@ -53,6 +54,7 @@ class FakeGopro:
     """Sustituto de WiredGoPro para las cámaras simuladas."""
 
     is_open = True
+    ip_address = "172.21.100.51"
 
 
 class FakeVideoCamera(GoProManager):
@@ -376,6 +378,96 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(RuntimeError):
             await camera.apply_video_settings({"resolution": "1080"})
+
+
+# ---------------------------------------------------------------------------
+# Recuperación del control USB tras un ciclo MEDIA
+# ---------------------------------------------------------------------------
+
+class UsbControlSpyCamera(CameraController):
+    """Cámara simulada que registra el reset de control USB."""
+
+    def __init__(self):
+        self.gopro = FakeGopro()
+        self.camera_id = "cam2"
+        self.serial = "035100"
+        self.full_serial = None
+        self.firmware = None
+        self.enabled = True
+        self.model = "HERO10 Black"
+        self.driver = "open_gopro"
+        self.role = "record"
+        self.notes = None
+        self.lock = asyncio.Lock()
+        self.camera_ip = "172.21.100.51"
+        self.recording = False
+        self.streaming = False
+        self.video_config = None
+        self.ffmpeg_process = None
+        self.mediamtx_api_url = ""
+        self.mediamtx_path = "gopro_cam2"
+        self.stream_udp_port = 8554
+        self.stream_rtsp_url = ""
+        self.local_ip = None
+        self.calls = []
+        self.new_session = 0
+
+    async def _new_wired_gopro(self):
+        self.new_session += 1
+        return self._install_spy(FakeGopro())
+
+    def _install_spy(self, gopro):
+        camera = self
+
+        class Response:
+            ok = True
+            status = "ErrorCode.SUCCESS"
+
+        class HttpCommand:
+            async def wired_usb_control(self, control):
+                camera.calls.append(f"wired_usb_control:{control.name}")
+
+            async def set_third_party_client_info(self):
+                camera.calls.append("set_third_party_client_info")
+
+            async def get_camera_state(self):
+                camera.calls.append("get_camera_state")
+                return Response()
+
+        gopro.http_command = HttpCommand()
+        return gopro
+
+
+class UsbControlRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_restore_control_resets_usb_control(self):
+        camera = UsbControlSpyCamera()
+
+        async def no_sleep(_delay):
+            return None
+
+        with mock.patch("gopro_api.controller.asyncio.sleep", new=no_sleep):
+            restored = await camera._restore_control_unlocked(True)
+
+        self.assertTrue(restored)
+        self.assertEqual(camera.new_session, 1)
+        self.assertEqual(
+            camera.calls,
+            [
+                "wired_usb_control:DISABLE",
+                "wired_usb_control:ENABLE",
+                "set_third_party_client_info",
+                "get_camera_state",
+            ],
+        )
+
+    async def test_restore_control_without_restore_does_nothing(self):
+        camera = UsbControlSpyCamera()
+
+        restored = await camera._restore_control_unlocked(False)
+
+        self.assertFalse(restored)
+        self.assertEqual(camera.calls, [])
+        self.assertEqual(camera.new_session, 0)
 
 
 # ---------------------------------------------------------------------------

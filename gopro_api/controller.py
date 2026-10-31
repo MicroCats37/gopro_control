@@ -3,6 +3,7 @@ import os
 from typing import Any
 
 from open_gopro import WiredGoPro
+from open_gopro.models import constants
 from open_gopro.models.constants.statuses import StatusId
 
 from gopro_manager import GoProManager
@@ -136,16 +137,66 @@ class CameraController(GoProManager):
         self.gopro = await self._new_wired_gopro()
         self.camera_ip = str(self.gopro.ip_address)
         self.recording = False
-
     async def _restore_control_unlocked(self, restore: bool) -> bool:
-        """Restaura CONTROL después de MEDIA sobre la misma cámara física."""
+        """Restaura CONTROL después de MEDIA sobre la misma cámara física.
+
+        El ciclo CONTROL -> MEDIA -> CONTROL deja la HERO10 con el
+        control USB en un estado inconsistente: las consultas de estado
+        siguen respondiendo, pero el shutter (start/stop de grabación)
+        devuelve ErrorCode.ERROR. Reactivar el control por USB con el
+        ciclo disable -> enable y reenviar la información de cliente
+        deja la cámara en un estado operable.
+
+        Sin esta recuperación, cualquier operación de media deja la
+        cámara inutilizable para grabar hasta que se repita el ciclo.
+        """
+
         if not restore:
             return False
 
         self.gopro = await self._new_wired_gopro()
         self.camera_ip = str(self.gopro.ip_address)
         await asyncio.sleep(0.5)
+
+        if not await self._reset_usb_control_unlocked():
+            # El control por USB no quedó operativo: reconstruimos la
+            # sesión de control y reintentamos el reset.
+            await self._reconnect_control_unlocked()
+            await asyncio.sleep(0.5)
+            await self._reset_usb_control_unlocked()
+
         return True
+
+    async def _reset_usb_control_unlocked(self) -> bool:
+        """Reinicia el control USB de la GoPro.
+
+        Devuelve True si la sesión de control sigue respondiendo.
+        """
+
+        try:
+            await self.gopro.http_command.wired_usb_control(
+                control=constants.Toggle.DISABLE
+            )
+            await asyncio.sleep(0.3)
+
+            await self.gopro.http_command.wired_usb_control(
+                control=constants.Toggle.ENABLE
+            )
+            await asyncio.sleep(0.3)
+
+            await self.gopro.http_command.set_third_party_client_info()
+            await asyncio.sleep(0.3)
+
+            response = await self.gopro.http_command.get_camera_state()
+
+            return bool(response.ok)
+
+        except Exception as error:
+            print(
+                f"[{self.camera_id}] Aviso: no se pudo reiniciar el "
+                f"control USB de la GoPro: {error!r}"
+            )
+            return False
 
     async def get_state(self):
         state = await super().get_state()
