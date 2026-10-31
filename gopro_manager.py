@@ -750,14 +750,32 @@ class GoProManager:
 
     @staticmethod
     def _display_video_settings(canonical: dict) -> dict:
-        """Forma legible de un conjunto canónico de ajustes."""
-        return {
-            "resolution": _resolution_display(canonical.get("resolution")),
-            "fps": canonical.get("fps"),
-            "lens": canonical.get("lens"),
-            "hypersmooth": canonical.get("hypersmooth"),
-            "gps": canonical.get("gps"),
-        }
+        """Forma legible de un conjunto canónico de ajustes.
+
+        Solo devuelve los campos presentes en el diccionario de entrada,
+        para no confundir "no solicitado" con "sin valor".
+        """
+
+        display = {}
+
+        for field in (
+            "resolution",
+            "fps",
+            "lens",
+            "hypersmooth",
+            "gps",
+        ):
+            if field not in canonical:
+                continue
+
+            value = canonical[field]
+
+            if field == "resolution":
+                value = _resolution_display(value)
+
+            display[field] = value
+
+        return display
 
     def _canonical_video_settings(self, values: dict) -> dict:
         """Valida y normaliza los ajustes solicitados por el cliente.
@@ -1529,14 +1547,17 @@ class GoProManager:
 
         async with self.lock:
 
-            restore_control = (
-                await self._enter_media_mode_unlocked()
-            )
-            
+            # El control de STREAM se comprueba ANTES de entrar en modo
+            # MEDIA: entrar en modo MEDIA cierra la sesión CONTROL y
+            # una cámara en streaming se quedaría sin control.
             if self.streaming:
                 raise RuntimeError(
                     "No se puede acceder a MEDIA mientras STREAM está activo."
                 )
+
+            restore_control = (
+                await self._enter_media_mode_unlocked()
+            )
 
             try:
 
@@ -1563,13 +1584,16 @@ class GoProManager:
     # =====================================================
     async def get_latest_media(self, media_type="video"):
         async with self.lock:
-            restore_control = (
-                await self._enter_media_mode_unlocked()
-            )
+            # Ver list_media(): el control de STREAM va antes de entrar
+            # en modo MEDIA para no dejar la cámara sin control.
             if self.streaming:
                 raise RuntimeError(
                     "No se puede acceder a MEDIA mientras STREAM está activo."
                 )
+
+            restore_control = (
+                await self._enter_media_mode_unlocked()
+            )
 
             try:
                 result = await self._list_media_http(
@@ -1916,6 +1940,19 @@ class GoProManager:
     # MEDIA - VALIDACIÓN DE PATH
     # =====================================================
 
+    def _ensure_media_access(self):
+        """Impide operaciones de media mientras la cámara está en STREAM.
+
+        Entrar en modo MEDIA cierra la sesión CONTROL de la GoPro: una
+        cámara en streaming se quedaría sin control, así que se rechaza
+        antes de tocar la sesión.
+        """
+
+        if self.streaming:
+            raise RuntimeError(
+                "No se puede acceder a MEDIA mientras STREAM está activo."
+            )
+
     @staticmethod
     def validate_media_path(camera_file: str) -> str:
         """Valida un path relativo dentro del namespace DCIM de la GoPro.
@@ -2119,6 +2156,8 @@ class GoProManager:
     async def get_media_info(self, camera_file: str) -> dict:
         """Metadata de un archivo de media de la cámara."""
 
+        self._ensure_media_access()
+
         path = self.validate_media_path(camera_file)
 
         try:
@@ -2254,6 +2293,8 @@ class GoProManager:
         MEDIA. Al final verifica que el archivo ya no exista.
         """
 
+        self._ensure_media_access()
+
         path = self.validate_media_path(camera_file)
 
         async with self.lock:
@@ -2382,10 +2423,7 @@ class GoProManager:
                     "No se puede transferir mientras la GoPro está grabando"
                 )
 
-            if self.streaming:
-                raise RuntimeError(
-                    "No se puede transferir mientras STREAM está activo"
-                )
+            self._ensure_media_access()
 
             source_url = (
                 f"{self._camera_base_url()}"

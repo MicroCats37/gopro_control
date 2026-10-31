@@ -285,6 +285,19 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result["applied"]["gps"], False)
         self.assertEqual(result["mismatches"], {})
 
+    async def test_put_echoes_only_requested_fields(self):
+        camera = FakeVideoCamera()
+
+        result = await camera.apply_video_settings(
+            {"resolution": "4K", "fps": 120, "lens": "wide"}
+        )
+
+        self.assertEqual(
+            sorted(result["requested"]),
+            ["fps", "lens", "resolution"],
+        )
+        self.assertEqual(result["requested"]["resolution"], "4K")
+
     async def test_configure_video_without_only_writes_every_setting(self):
         """PRESERVE: sin `only` se escriben los cinco ajustes, como antes."""
 
@@ -461,6 +474,24 @@ class MediaDeleteTests(unittest.IsolatedAsyncioTestCase):
             {"100GOPRO/GX010674.MP4"},
         )
         self.assertFalse(camera.delete_all_called)
+
+    async def test_media_access_is_rejected_while_streaming(self):
+        camera = FakeMediaCamera()
+        camera.streaming = True
+
+        for coroutine in (
+            camera.list_media_items(),
+            camera.get_latest_media_item(),
+            camera.get_media_info("100GOPRO/GX010673.MP4"),
+            camera.delete_media_file("100GOPRO/GX010673.MP4"),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                await coroutine
+
+            self.assertIn("STREAM", str(ctx.exception))
+
+        self.assertEqual(camera.deleted, [])
+        self.assertEqual(camera.files, {"100GOPRO/GX010673.MP4"})
 
     async def test_delete_rejects_traversal(self):
         camera = FakeMediaCamera()
