@@ -9,13 +9,22 @@ estadísticas de ventana del eje Z (ver
 Direcciones y registros
 -----------------------
 
-* ``WHO_AM_I`` (0x00) = ``0x12`` identifica al ICM-20948.
+* ``WHO_AM_I`` (0x00) = ``0xEA`` identifica al ICM-20948.
 * ``PWR_MGMT_1`` (0x6B) despierta el sensor y elige la fuente de reloj.
 * ``PWR_MGMT_2`` (0x6C) habilita acelerómetro y giroscopio.
-* ``ACCEL_CONFIG`` (0x1C) = ±2 g (16384 LSB/g).
-* ``GYRO_CONFIG`` (0x1B) = ±250 °/s (131 LSB/°/s).
+* ``ACCEL_CONFIG`` (0x19) = ±2 g (16384 LSB/g) y la tasa de salida del
+  acelerómetro en los bits [7:5].
+* ``GYRO_CONFIG`` (0x1A) = ±250 °/s (131 LSB/°/s) y la tasa de salida del
+  giroscopio en los bits [7:5].
 * Bloque de lectura continuo desde ``0x3B`` (14 bytes): acelerómetro (6),
   temperatura (2) y giroscopio (6).
+
+El mapa de registros del ICM-20948 **no** es el del MPU-6050: el rango y la
+tasa del acelerómetro están en ``0x19`` y los del giroscopio en ``0x1A``
+(``0x1B`` y ``0x1C`` son ``GYRO_CONFIG2`` y ``ACCEL_CONFIG2``). Además la
+tasa de salida (ODR) vive en los bits [7:5] de esos mismos registros: si el
+ODR vale 0 el sensor no genera ninguna muestra y los registros de datos se
+leen a cero aunque el sensor esté bien cableado.
 
 Descubrimiento
 --------------
@@ -40,15 +49,52 @@ __all__ = ["Icm20948Sensor"]
 REG_WHO_AM_I = 0x00
 REG_PWR_MGMT_1 = 0x6B
 REG_PWR_MGMT_2 = 0x6C
-REG_GYRO_CONFIG = 0x1B
-REG_ACCEL_CONFIG = 0x1C
+REG_ACCEL_CONFIG = 0x19
+REG_GYRO_CONFIG = 0x1A
 REG_ACCEL_XOUT_H = 0x3B
 REG_READ_LEN = 14  # accel(6) + temp(2) + gyro(6)
 
-WHO_AM_I_ICM20948 = 0x12
+#: ``WHO_AM_I`` del ICM-20948.
+WHO_AM_I_ICM20948 = 0xEA
+
+#: ``WHO_AM_I`` de los IMU de la familia ICM-20689/MPU-9250 (0x12). Se
+#: aceptan porque comparten mapa de registros.
+WHO_AM_I_ICM20689 = 0x12
+
+#: Valores de ``WHO_AM_I`` que identifican un IMU compatible.
+VALID_WHO_AM_I = (WHO_AM_I_ICM20948, WHO_AM_I_ICM20689)
+
+#: Rango del acelerómetro: 0x00 = ±2 g.
+ACCEL_FS_FULL_SCALE = 0x00
+#: Rango del giroscopio: 0x00 = ±250 °/s.
+GYRO_FS_FULL_SCALE = 0x00
+
+#: Tasas de salida del ICM-20948: código ODR -> frecuencia en Hz.
+ODR_RATES: Dict[int, int] = {
+    0: 0,
+    1: 32,
+    2: 64,
+    3: 100,
+    4: 125,
+    5: 250,
+    6: 500,
+    7: 1000,
+}
 
 ACCEL_LSB_PER_G = 16384.0   # ACCEL_CONFIG = ±2 g
 GYRO_LSB_PER_DPS = 131.0    # GYRO_CONFIG = ±250 °/s
+
+
+def odr_code_for_rate(rate_hz: float) -> int:
+    """Código ODR (bits [7:5]) más lento que aún cubre ``rate_hz``."""
+
+    for code in sorted(ODR_RATES):
+        if code == 0:
+            continue
+        if ODR_RATES[code] >= rate_hz:
+            return code
+    return max(ODR_RATES)
+
 
 
 class Icm20948Sensor(SensorBase):
@@ -136,7 +182,7 @@ class Icm20948Sensor(SensorBase):
                     except Exception:
                         continue
                     log.append("bus %s 0x%02X: WHO_AM_I=0x%02X" % (bus_no, address, who))
-                    if who == WHO_AM_I_ICM20948:
+                    if who in VALID_WHO_AM_I:
                         with self._lock:
                             self._active_bus = bus_no
                             self._active_address = address
@@ -154,15 +200,28 @@ class Icm20948Sensor(SensorBase):
         return None
 
     def _configure(self, bus, address: int) -> None:
-        """Despierta y configura el IMU."""
+        """Despierta y configura el IMU.
+
+        La secuencia es la de la hoja de datos del ICM-20948: reset, despertar
+        con el oscilador interno, habilitar acelerómetro y giroscopio y
+        finalmente fijar rango **y** tasa de salida.
+
+        Los bits [7:5] de ``ACCEL_CONFIG`` y ``GYRO_CONFIG`` son la tasa de
+        salida (ODR). Con ODR = 0 el sensor no emite ninguna muestra, así que
+        una configuración sin ODR deja los registros de datos a cero aunque el
+        sensor esté bien cableado.
+        """
+
+        odr = odr_code_for_rate(self.read_rate_hz)
 
         bus.write_byte_data(address, REG_PWR_MGMT_1, 0x80)  # reset
         time.sleep(0.1)
-        bus.write_byte_data(address, REG_PWR_MGMT_1, 0x01)  # wake up + PLL gyro X
+        bus.write_byte_data(address, REG_PWR_MGMT_1, 0x01)  # wake up + internal osc
         time.sleep(0.01)
         bus.write_byte_data(address, REG_PWR_MGMT_2, 0x00)  # accel + gyro on
-        bus.write_byte_data(address, REG_GYRO_CONFIG, 0x00)   # ±250 °/s
-        bus.write_byte_data(address, REG_ACCEL_CONFIG, 0x00)  # ±2 g
+        # Rango +-2 g / +-250 dps y ODR suficiente para la cadencia pedida.
+        bus.write_byte_data(address, REG_ACCEL_CONFIG, (odr << 5) | ACCEL_FS_FULL_SCALE)
+        bus.write_byte_data(address, REG_GYRO_CONFIG, (odr << 5) | GYRO_FS_FULL_SCALE)
         time.sleep(0.05)
 
     def _read_loop(self, bus, address: int) -> None:
@@ -282,6 +341,8 @@ class Icm20948Sensor(SensorBase):
             "sample_count": count,
             "sample_rate_hz": round(rate, 3),
             "read_rate_hz": self.read_rate_hz,
+            "odr_code": odr_code_for_rate(self.read_rate_hz),
+            "odr_hz": ODR_RATES[odr_code_for_rate(self.read_rate_hz)],
             "window": self.stats(),
             "sample": latest,
             "scan": scan_log,

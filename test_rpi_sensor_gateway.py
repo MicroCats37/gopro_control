@@ -14,11 +14,15 @@ telemetría y defaults del bridge de la NX.
 import json
 import os
 import sqlite3
+import struct
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 
 from services.rpi_sensor_gateway.app import SensorGateway
 from services.rpi_sensor_gateway.config import (
@@ -27,7 +31,8 @@ from services.rpi_sensor_gateway.config import (
     ZedF9RConfig,
     load_config,
 )
-from services.rpi_sensor_gateway.sensors.icm20948 import _s16
+from services.rpi_sensor_gateway.sensors.icm20948 import Icm20948Sensor, _s16
+from services.rpi_sensor_gateway.sensors.neo_m8p import NeoM8PSensor
 from services.rpi_sensor_gateway.storage.sqlite_store import SqliteStore
 from services.rpi_sensor_gateway.telemetry.position import (
     MAX_FIX_AGE_S,
@@ -98,6 +103,22 @@ class PositionSelectionTest(unittest.TestCase):
         stale = make_fix(age_s=MAX_FIX_AGE_S + 1.0)
         position = build_position(stale, make_fix(lat=3.0, lon=4.0))
         self.assertEqual(position["source"], PositionSource.NEO_M8P_BACKUP.value)
+
+    def test_a_fix_of_the_real_zed_period_is_still_valid(self):
+        # El ZED-F9R entrega NAV-PVT cada ~6 s (medido: 0,167 Hz), asi que un
+        # fix de 6 s es el caso normal y no debe descartarse por caducado.
+        six_seconds_old = make_fix(age_s=6.0)
+        position = build_position(six_seconds_old, None)
+        self.assertEqual(position["source"], PositionSource.ZED_F9R.value)
+        self.assertTrue(position["quality"]["valid"])
+        self.assertEqual(position["lat"], -12.0794825)
+
+    def test_a_frozen_fix_is_rejected(self):
+        # Un fix congelado (minutos sin refrescar) si se descarta.
+        frozen = make_fix(age_s=30.0)
+        position = build_position(frozen, None)
+        self.assertEqual(position["source"], PositionSource.UNAVAILABLE.value)
+        self.assertFalse(position["quality"]["valid"])
 
     def test_out_of_range_coordinates_are_invalid(self):
         self.assertFalse(is_valid_fix(make_fix(lat=91.0)))
@@ -354,6 +375,492 @@ class Signed16Test(unittest.TestCase):
         self.assertEqual(_s16(0xFF, 0xF0), -16)
         self.assertEqual(_s16(0x80, 0x00), -32768)
         self.assertEqual(_s16(0x7F, 0xFF), 32767)
+
+
+# ---------------------------------------------------------------------------
+# Utilidades para simular hardware en las pruebas del ICM-20948
+# ---------------------------------------------------------------------------
+
+#: Escalas del ICM-20948 con ACCEL_CONFIG = +-2 g y GYRO_CONFIG = +-250 dps.
+ACCEL_LSB_PER_G = 16384.0
+
+
+def nmea_sentence(body):
+    """Frase NMEA con su checksum correcto."""
+
+    checksum = 0
+    for byte in body.encode("ascii"):
+        checksum ^= byte
+    return ("$%s*%02X\r\n" % (body, checksum)).encode("ascii")
+
+
+def ubx_frame(cls, mid, payload=b""):
+    """Trama UBX con su checksum de Fletcher correcto."""
+
+    head = bytes([0xB5, 0x62, cls, mid, len(payload) & 0xFF, (len(payload) >> 8) & 0xFF])
+    ck_a = 0
+    ck_b = 0
+    for byte in head[2:] + payload:
+        ck_a = (ck_a + byte) & 0xFF
+        ck_b = (ck_b + ck_a) & 0xFF
+    return head + payload + bytes([ck_a, ck_b])
+
+
+def wait_until(predicate, timeout=10.0, interval=0.02):
+    """Espera a que ``predicate`` sea cierto; devuelve si lo fue."""
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+class FakeIcmBus:
+    """Bus I2C simulado con un ICM-20948 en 0x69.
+
+    ``z_g_series`` es la serie de aceleración del eje Z que el sensor devuelve
+    en cada lectura (en g); el resto de ejes vale cero.
+    """
+
+    def __init__(self, z_g_series):
+        self.z_g_series = list(z_g_series)
+        self.writes = []
+        self.index = 0
+        self.closed = False
+
+    def _last_write(self, register, default=0x00):
+        for _address, reg, value in reversed(self.writes):
+            if reg == register:
+                return value
+        return default
+
+    def read_byte_data(self, address, register):
+        if register == 0x00:
+            return 0xEA
+        if register in (0x19, 0x1A, 0x6B, 0x6C):
+            return self._last_write(register)
+        return 0x00
+
+    def write_byte_data(self, address, register, value):
+        self.writes.append((address, register, value))
+
+    def read_i2c_block_data(self, address, register, length):
+        z_g = self.z_g_series[self.index % len(self.z_g_series)]
+        self.index += 1
+        accel_z = int(round(z_g * ACCEL_LSB_PER_G))
+        # Los registros de datos del ICM-20948 son big-endian.
+        payload = b"".join(struct.pack(">h", value) for value in (
+            0, 0, accel_z, 0, 0, 0, 0,
+        ))
+        return payload[:length]
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+        return False
+
+
+class FakeSmbus2:
+    """Módulo ``smbus2`` simulado que devuelve siempre el mismo bus."""
+
+    def __init__(self, bus):
+        self.SMBus = lambda bus_no: bus
+
+
+class FakeSerialModule:
+    """Módulo ``serial`` simulado que registra los puertos que se abren."""
+
+    def __init__(self, opened):
+        self._opened = opened
+
+    def Serial(self, port=None, **kwargs):
+        self._opened.append(port)
+        raise OSError("este puerto no se debe abrir: ya lo usa el ZED-F9R")
+
+
+class FakeNmeaSentence:
+    """Frase NMEA ya parseada."""
+
+    def __init__(self, **fields):
+        for key, value in fields.items():
+            setattr(self, key, value)
+
+
+class FakePynmea2Module:
+    """``pynmea2`` tal y como está instalado en la Raspberry (1.18.0).
+
+    Esa versión **no** expone ninguna clase ``NMEAReader``: solo ``parse`` y
+    ``ParseError``. Es el mismo enfoque que usa ``train_navigation``.
+    """
+
+    class ParseError(Exception):
+        pass
+
+    @staticmethod
+    def parse(raw_line):
+        if not raw_line.startswith("$GNGGA"):
+            raise FakePynmea2Module.ParseError("frase no soportada")
+        return FakeNmeaSentence(
+            sentence_type="GGA",
+            gps_qual=1,
+            num_sats=12,
+            latitude=41.7988867,
+            longitude=-12.0794598,
+            altitude=90.4,
+            horizontal_dilution=0.99,
+            timestamp="13:59:57",
+        )
+
+
+class FakeNmeaStream:
+    """Puerto serie simulado que emite frases NMEA."""
+
+    def __init__(self, sentences):
+        self.buffer = b"".join(sentences)
+        self.lines = list(sentences)
+        self.position = 0
+
+    def read(self, size=1):
+        chunk = self.buffer[self.position:self.position + size]
+        self.position += len(chunk)
+        return chunk
+
+    def readline(self):
+        if not self.lines:
+            return b""
+        return self.lines.pop(0)
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+        return False
+
+
+class FakeSerialWithNmea:
+    """Módulo ``serial`` simulado que entrega frases NMEA."""
+
+    def __init__(self, sentences):
+        self.sentences = sentences
+        self.opened = []
+
+    def Serial(self, port=None, **kwargs):
+        self.opened.append(port)
+        return FakeNmeaStream(self.sentences)
+
+
+# ---------------------------------------------------------------------------
+# ICM-20948: identificacion, configuracion y lectura en crudo
+# ---------------------------------------------------------------------------
+
+class Icm20948DriverTest(unittest.TestCase):
+
+    def setUp(self):
+        self._real_smbus2 = sys.modules.get("smbus2")
+        self.bus = FakeIcmBus([1.0])
+        sys.modules["smbus2"] = FakeSmbus2(self.bus)
+
+    def tearDown(self):
+        if self._real_smbus2 is None:
+            sys.modules.pop("smbus2", None)
+        else:
+            sys.modules["smbus2"] = self._real_smbus2
+
+    def _start(self, z_g_series, read_rate_hz=200.0, window_s=60.0):
+        self.bus = FakeIcmBus(z_g_series)
+        sys.modules["smbus2"] = FakeSmbus2(self.bus)
+        sensor = Icm20948Sensor(
+            candidate_buses=(1,),
+            candidate_addresses=(0x69,),
+            read_rate_hz=read_rate_hz,
+            window_s=window_s,
+        )
+        sensor.start()
+        self.addCleanup(sensor.stop)
+        return sensor
+
+    def test_identifies_the_icm20948_by_who_am_i_0xea(self):
+        sensor = self._start([1.0])
+        self.assertTrue(wait_until(lambda: sensor.status()["sample_count"] >= 5))
+
+        status = sensor.status()
+        self.assertTrue(status["available"])
+        self.assertEqual(status["who_am_i"], "0xEA")
+        self.assertEqual(status["bus"], 1)
+        self.assertEqual(status["address"], "0x69")
+        self.assertIsNone(status["error"])
+
+    def test_configures_the_icm20948_registers_with_an_active_output_rate(self):
+        sensor = self._start([1.0])
+        self.assertTrue(wait_until(lambda: sensor.status()["sample_count"] >= 5))
+
+        written = {reg: value for _address, reg, value in self.bus.writes}
+        # El mapa de registros del ICM-20948 usa 0x19/0x1A (no 0x1C/0x1B).
+        self.assertIn(0x19, written)
+        self.assertIn(0x1A, written)
+        # La tasa de salida (ODR) vive en los bits [7:5]: si vale 0 el sensor
+        # no produce ninguna muestra.
+        self.assertTrue(written[0x19] & 0xE0, "ODR del acelerometro inactivo")
+        self.assertTrue(written[0x1A] & 0xE0, "ODR del giroscopio inactivo")
+        # Rango: +-2 g (16384 LSB/g) y +-250 dps (131 LSB/dps).
+        self.assertEqual(written[0x19] & 0x07, 0)
+        self.assertEqual(written[0x1A] & 0x07, 0)
+        # Despertar el sensor.
+        self.assertEqual(written.get(0x6B) & 0x01, 1)
+
+    def test_publishes_the_raw_values_without_filtering(self):
+        sensor = self._start([1.0])
+        self.assertTrue(wait_until(lambda: sensor.status()["sample_count"] >= 5))
+
+        sample = sensor.status()["sample"]
+        self.assertIsNotNone(sample)
+        self.assertEqual(sample["accel_raw"], {"x": 0, "y": 0, "z": 16384})
+        self.assertEqual(sample["gyro_raw"], {"x": 0, "y": 0, "z": 0})
+        self.assertAlmostEqual(sample["accel_g"]["z"], 1.0, places=6)
+        self.assertAlmostEqual(sample["accel_mps2"]["z"], 9.80665, places=4)
+        self.assertAlmostEqual(sample["gyro_dps"]["z"], 0.0, places=6)
+        self.assertEqual(sample["scale"]["accel_lsb_per_g"], 16384.0)
+        self.assertEqual(sample["scale"]["gyro_lsb_per_dps"], 131.0)
+
+    def test_computes_the_vibration_statistics_of_the_z_axis(self):
+        sensor = self._start([0.0, 1.5])
+        self.assertTrue(wait_until(
+            lambda: sensor.status()["sample_count"] >= 20
+            and sensor.status()["sample_count"] % 2 == 0
+        ))
+
+        stats = sensor.status()["window"]
+        self.assertEqual(stats["window_samples"], sensor.status()["sample_count"])
+        self.assertAlmostEqual(stats["accel_z_mean"], 0.75, places=6)
+        self.assertAlmostEqual(stats["accel_z_rms"], (1.125 ** 0.5), places=5)
+        self.assertAlmostEqual(stats["accel_z_peak"], 1.5, places=6)
+        self.assertAlmostEqual(stats["accel_z_peak_to_peak"], 1.5, places=6)
+
+    def test_measures_the_sample_rate(self):
+        sensor = self._start([1.0], read_rate_hz=100.0)
+        self.assertTrue(wait_until(lambda: sensor.status()["sample_count"] >= 30))
+
+        rate = sensor.status()["sample_rate_hz"]
+        self.assertGreater(rate, 50.0)
+        self.assertLess(rate, 150.0)
+
+
+# ---------------------------------------------------------------------------
+# NEO-M8P: deteccion de protocolo con checksum y exclusion de puertos
+# ---------------------------------------------------------------------------
+
+class NeoM8PProtocolSniffTest(unittest.TestCase):
+
+    def test_accepts_a_nmea_sentence_with_a_valid_checksum(self):
+        from services.rpi_sensor_gateway.sensors.neo_m8p import sniff_protocol
+
+        body = "GNGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,"
+        self.assertEqual(sniff_protocol(nmea_sentence(body)), "nmea")
+
+    def test_rejects_a_nmea_sentence_with_a_broken_checksum(self):
+        from services.rpi_sensor_gateway.sensors.neo_m8p import sniff_protocol
+
+        sentence = bytearray(nmea_sentence(
+            "GNGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,"))
+        sentence[-3] = ord("0") if sentence[-3] != ord("0") else ord("1")
+        self.assertIsNone(sniff_protocol(bytes(sentence)))
+
+    def test_accepts_a_ubx_frame_with_a_valid_checksum(self):
+        from services.rpi_sensor_gateway.sensors.neo_m8p import sniff_protocol
+
+        self.assertEqual(sniff_protocol(ubx_frame(0x01, 0x07, b"\x00" * 92)), "ubx")
+
+    def test_rejects_the_ubx_sync_bytes_without_a_valid_frame(self):
+        from services.rpi_sensor_gateway.sensors.neo_m8p import sniff_protocol
+
+        self.assertIsNone(sniff_protocol(b"\xb5\x62not a real frame"))
+
+    def test_rejects_random_bytes(self):
+        from services.rpi_sensor_gateway.sensors.neo_m8p import sniff_protocol
+
+        self.assertIsNone(sniff_protocol(b"random bytes 0123456789"))
+
+    def test_rejects_an_empty_buffer(self):
+        from services.rpi_sensor_gateway.sensors.neo_m8p import sniff_protocol
+
+        self.assertIsNone(sniff_protocol(b""))
+
+
+class DeviceResolutionTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.target = os.path.join(self.tmp.name, "ttyZ")
+        self.alias = os.path.join(self.tmp.name, "serialZ")
+        self.other = os.path.join(self.tmp.name, "ttyY")
+        open(self.target, "wb").close()
+        open(self.other, "wb").close()
+        os.symlink(self.target, self.alias)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_two_aliases_of_the_same_uart_are_the_same_device(self):
+        from services.rpi_sensor_gateway.sensors.neo_m8p import same_device
+
+        self.assertTrue(same_device(self.target, self.alias))
+
+    def test_different_uarts_are_different_devices(self):
+        from services.rpi_sensor_gateway.sensors.neo_m8p import same_device
+
+        self.assertFalse(same_device(self.target, self.other))
+
+
+class NeoM8PNmeaReadingTest(unittest.TestCase):
+    """El lector NMEA debe funcionar con el ``pynmea2`` de la Raspberry.
+
+    En la Raspberry esta instalado ``pynmea2`` 1.18.0, que **no** expone
+    ninguna clase ``NMEAReader``: solo ``parse`` y ``ParseError``. Es el
+    mismo enfoque que usa el ``train_navigation`` ya validado.
+    """
+
+    def setUp(self):
+        self._real_serial = sys.modules.get("serial")
+        self._real_pynmea2 = sys.modules.get("pynmea2")
+        self.sentences = [nmea_sentence(
+            "GNGGA,135957.00,-1204.7672,S,07747.9332,W,1,12,0.99,90.4,M,45.0,M,,")]
+        sys.modules["serial"] = FakeSerialWithNmea(self.sentences)
+        sys.modules["pynmea2"] = FakePynmea2Module
+
+    def tearDown(self):
+        for name, value in (("serial", self._real_serial),
+                            ("pynmea2", self._real_pynmea2)):
+            if value is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = value
+
+    def test_reads_a_gga_sentence_without_a_pynmea2_reader_class(self):
+        sensor = NeoM8PSensor(port="/dev/ttyFake0", baud=9600)
+        sensor.start()
+        self.addCleanup(sensor.stop)
+
+        self.assertTrue(wait_until(lambda: sensor.fix() is not None))
+        fix = sensor.fix()
+        self.assertTrue(fix["valid"])
+        self.assertTrue(fix["available"])
+        self.assertAlmostEqual(fix["lat"], 41.7988867, places=6)
+        self.assertAlmostEqual(fix["lon"], -12.0794598, places=6)
+        self.assertEqual(fix["num_sv"], 12)
+        self.assertEqual(fix["fix_type"], 3)
+        self.assertIsNone(sensor.status()["error"])
+
+
+class NeoM8PUartExclusionTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.target = os.path.join(self.tmp.name, "ttyZ")
+        self.alias = os.path.join(self.tmp.name, "serialZ")
+        open(self.target, "wb").close()
+        os.symlink(self.target, self.alias)
+        self.opened = []
+        self._real_serial = sys.modules.get("serial")
+        sys.modules["serial"] = FakeSerialModule(self.opened)
+
+    def tearDown(self):
+        if self._real_serial is None:
+            sys.modules.pop("serial", None)
+        else:
+            sys.modules["serial"] = self._real_serial
+        self.tmp.cleanup()
+
+    def test_never_opens_the_uart_already_used_by_the_zed(self):
+        sensor = NeoM8PSensor(
+            candidate_ports=(self.alias,),
+            exclude_ports=(self.target,),
+        )
+        sensor.start()
+        self.addCleanup(sensor.stop)
+
+        self.assertTrue(wait_until(
+            lambda: any("EXCLUIDO" in attempt for attempt in sensor.status()["attempts"])))
+        self.assertEqual(self.opened, [], "el UART del ZED-F9R no se debe abrir")
+
+
+# ---------------------------------------------------------------------------
+# Defaults del gateway y unidad de systemd
+# ---------------------------------------------------------------------------
+
+class GatewayConfigDefaultsTest(unittest.TestCase):
+
+    def setUp(self):
+        self._saved = {name: os.environ.pop(name, None)
+                       for name in ("ZED_F9R_PORT", "NEO_M8P_PORT")}
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            if value is not None:
+                os.environ[name] = value
+
+    def test_zed_defaults_to_the_mini_uart(self):
+        # El ZED-F9R esta cableado al mini UART (ttyS0). /dev/serial0 depende
+        # de los alias del device tree (dtoverlay=uart1 los invierte), asi que
+        # el default tiene que ser el nodo estable del dispositivo.
+        self.assertEqual(load_config().zed.port, "/dev/ttyS0")
+        self.assertEqual(load_config().zed.baud, 38400)
+
+    def test_neo_candidates_include_the_secondary_uart(self):
+        from services.rpi_sensor_gateway.config import NEO_M8P_CANDIDATE_PORTS
+
+        self.assertIn("/dev/ttyAMA0", NEO_M8P_CANDIDATE_PORTS)
+        self.assertIn("/dev/serial0", NEO_M8P_CANDIDATE_PORTS)
+
+    def test_icm_candidates_cover_bus_1_and_address_0x69(self):
+        from services.rpi_sensor_gateway.config import (
+            ICM20948_CANDIDATE_ADDRESSES,
+            ICM20948_CANDIDATE_BUSES,
+        )
+
+        self.assertIn(1, ICM20948_CANDIDATE_BUSES)
+        self.assertIn(0x69, ICM20948_CANDIDATE_ADDRESSES)
+
+    def test_the_gateway_uses_the_shared_candidate_lists(self):
+        from services.rpi_sensor_gateway import app as app_module
+        from services.rpi_sensor_gateway.config import (
+            ICM20948_CANDIDATE_BUSES,
+            NEO_M8P_CANDIDATE_PORTS,
+        )
+
+        self.assertIs(app_module.NEO_M8P_CANDIDATE_PORTS, NEO_M8P_CANDIDATE_PORTS)
+        self.assertIs(app_module.ICM20948_CANDIDATE_BUSES, ICM20948_CANDIDATE_BUSES)
+
+
+class SystemdUnitTest(unittest.TestCase):
+
+    def _unit_path(self):
+        return os.path.join(
+            REPO_ROOT, "services", "rpi_sensor_gateway", "rpi-sensor-gateway.service")
+
+    def test_the_unit_file_ships_with_the_service(self):
+        self.assertTrue(os.path.exists(self._unit_path()))
+
+    def test_the_unit_runs_the_gateway_as_pi_with_automatic_restart(self):
+        with open(self._unit_path()) as handle:
+            content = handle.read()
+        self.assertIn("User=pi", content)
+        self.assertIn("WorkingDirectory=/home/pi/rpi_sensor_gateway", content)
+        self.assertIn("Restart=always", content)
+        self.assertIn("services.rpi_sensor_gateway.app:app", content)
+        self.assertIn("--host 0.0.0.0", content)
+        self.assertIn("--port 9000", content)
+        self.assertIn("WantedBy=multi-user.target", content)
 
 
 if __name__ == "__main__":

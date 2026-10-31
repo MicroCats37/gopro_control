@@ -8,34 +8,51 @@ Estrategia de conexión
 ----------------------
 
 1. Si se indica ``NEO_M8P_PORT`` se usa ese puerto.
-2. Si no, se recorren los candidatos habituales (``/dev/ttyS0``,
-   ``/dev/serial1``, ``/dev/ttyUSB*``...) **excluyendo el puerto que ya usa el
-   ZED-F9R**, porque el UART es exclusivo: dos procesos no pueden abrirlo.
+2. Si no, se recorren los candidatos habituales (``/dev/ttyAMA0``,
+   ``/dev/serial0``, ``/dev/ttyUSB*``...) **excluyendo el puerto que ya usa el
+   ZED-F9R**, porque el UART es exclusivo: dos procesos no pueden abrirlo. La
+   exclusión se hace sobre el **dispositivo real**, no sobre la cadena: dos
+   alias del mismo UART (por ejemplo ``/dev/serial1`` y ``/dev/ttyS0``) son el
+   mismo puerto y no se abren dos veces.
 3. En cada candidato se intenta cada baud habitual y se **espía** el tráfico
-   durante un instante para deducir el protocolo:
-   * frases NMEA (``$``) -> se parsea con ``pynmea2`` (mismo enfoque que
-     ``train_navigation/nmea_reader.py``),
-   * tramas UBX (``b5 62``) -> se parsea con ``pyubx2``.
+   durante un instante para deducir el protocolo. La deducción **valida los
+   checksums**: una frase NMEA solo cuenta si su checksum XOR coincide y una
+   trama UBX solo cuenta si su checksum de Fletcher es correcto. Bytes sueltos
+   (ruido de un baud incorrecto) no se consideran tráfico válido.
+4. Las frases NMEA se parsean con ``pynmea2.parse()`` linea a linea, el mismo
+   enfoque que el ``train_navigation`` ya validado; las tramas UBX con
+   ``pyubx2``.
 
-Si no hay ningún puerto con tráfico, el sensor queda en estado
+Si no hay ningún puerto con tráfico válido, el sensor queda en estado
 ``unavailable`` y publica el motivo exacto. No se inventa ningún dato.
 """
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .base import SensorBase
 
-__all__ = ["NeoM8PSensor"]
+__all__ = [
+    "NeoM8PSensor",
+    "resolve_device",
+    "same_device",
+    "sniff_protocol",
+    "valid_nmea_sentences",
+    "valid_ubx_frames",
+]
 
 #: Baud habituales de un NEO-M8P (9600 es el de fábrica).
 CANDIDATE_BAUDS = (9600, 38400, 115200, 57600, 4800, 19200)
 
 #: Tiempo que se escucha un puerto para deducir su protocolo.
 SNIFF_SECONDS = 2.0
+
+#: Longitud máxima de payload UBX admitida al validar una trama.
+MAX_UBX_PAYLOAD = 4096
 
 FIX_TYPE_NAMES = {
     0: "NO FIX",
@@ -46,6 +63,105 @@ FIX_TYPE_NAMES = {
     5: "TIME ONLY",
 }
 VALID_FIX_TYPES = (3, 4)
+
+
+def resolve_device(path: str) -> str:
+    """Ruta real de un nodo de dispositivo.
+
+    ``/dev/serial1`` y ``/dev/ttyS0`` pueden ser el mismo UART. Como el UART
+    es exclusivo, las comparaciones deben hacerse sobre el dispositivo real y
+    no sobre la cadena que se escribió.
+    """
+
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return path
+
+
+def same_device(first: str, second: str) -> bool:
+    """``True`` si ambas rutas apuntan al mismo dispositivo."""
+
+    return resolve_device(first) == resolve_device(second)
+
+
+def valid_nmea_sentences(data: bytes) -> List[str]:
+    """Frases NMEA del buffer con el checksum XOR correcto."""
+
+    sentences: List[str] = []
+    for raw in data.split(b"\n"):
+        raw = raw.strip(b"\r")
+        if not raw.startswith(b"$"):
+            continue
+        body = raw[1:]
+        if b"*" not in body:
+            continue
+        payload, _, given = body.rpartition(b"*")
+        given = given.strip()[:2]
+        if len(given) != 2:
+            continue
+        try:
+            expected = int(given, 16)
+        except ValueError:
+            continue
+        checksum = 0
+        for byte in payload:
+            checksum ^= byte
+        if checksum == expected:
+            sentences.append(raw.decode("latin-1"))
+    return sentences
+
+
+def valid_ubx_frames(data: bytes) -> List[Tuple[int, int]]:
+    """Tramas UBX del buffer con el checksum de Fletcher correcto.
+
+    Devuelve la lista de pares ``(clase, id)`` de cada trama válida.
+    """
+
+    frames: List[Tuple[int, int]] = []
+    index = 0
+    size = len(data)
+    while index + 8 <= size:
+        if data[index] != 0xB5 or data[index + 1] != 0x62:
+            index += 1
+            continue
+        cls = data[index + 2]
+        mid = data[index + 3]
+        length = data[index + 4] | (data[index + 5] << 8)
+        if length > MAX_UBX_PAYLOAD:
+            index += 1
+            continue
+        total = 6 + length + 2
+        if index + total > size:
+            index += 1
+            continue
+        ck_a = 0
+        ck_b = 0
+        for byte in data[index + 2:index + 6 + length]:
+            ck_a = (ck_a + byte) & 0xFF
+            ck_b = (ck_b + ck_a) & 0xFF
+        if data[index + 6 + length] == ck_a and data[index + 7 + length] == ck_b:
+            frames.append((cls, mid))
+            index += total
+        else:
+            index += 1
+    return frames
+
+
+def sniff_protocol(data: bytes) -> Optional[str]:
+    """Deduce el protocolo de un buffer GNSS validando los checksums.
+
+    * ``"ubx"``: hay al menos una trama UBX con el checksum correcto.
+    * ``"nmea"``: hay al menos una frase NMEA con el checksum correcto.
+    * ``None``: no hay ninguna trama válida (ruido o baud incorrecto).
+    """
+
+    if valid_ubx_frames(data):
+        return "ubx"
+    if valid_nmea_sentences(data):
+        return "nmea"
+    return None
+
 
 
 def _safe_float(value) -> Optional[float]:
@@ -138,13 +254,21 @@ class NeoM8PSensor(SensorBase):
         import serial
 
         attempts: List[str] = []
+        tried: List[str] = []
         for port in self.candidate_ports:
-            if port in self.exclude_ports:
+            if any(same_device(port, excluded) for excluded in self.exclude_ports):
                 attempts.append("%s: EXCLUIDO (lo usa el ZED-F9R)" % port)
                 continue
             if not _port_exists(port):
                 attempts.append("%s: no existe" % port)
                 continue
+            # Dos alias del mismo UART (por ejemplo /dev/serial1 y
+            # /dev/ttyS0) no se prueban dos veces.
+            resolved = resolve_device(port)
+            if resolved in tried:
+                attempts.append("%s: ya probado (%s)" % (port, resolved))
+                continue
+            tried.append(resolved)
             for baud in self.candidate_bauds:
                 if self._stop.is_set():
                     return
@@ -155,7 +279,7 @@ class NeoM8PSensor(SensorBase):
                     attempts.append("%s@%d: %s" % (port, baud, exc))
                     continue
                 if protocol is None:
-                    attempts.append("%s@%d: sin tráfico" % (port, baud))
+                    attempts.append("%s@%d: sin tráfico válido" % (port, baud))
                     continue
                 attempts.append("%s@%d: %s OK" % (port, baud, protocol))
                 with self._lock:
@@ -173,7 +297,11 @@ class NeoM8PSensor(SensorBase):
 
     @staticmethod
     def _sniff(stream) -> Optional[str]:
-        """Escucha un instante y deduce el protocolo del receptor."""
+        """Escucha un instante y deduce el protocolo del receptor.
+
+        Solo se acepta tráfico con el checksum correcto: bytes sueltos de un
+        baud incorrecto no se consideran una frase NMEA ni una trama UBX.
+        """
 
         deadline = time.monotonic() + SNIFF_SECONDS
         buffer = bytearray()
@@ -184,31 +312,45 @@ class NeoM8PSensor(SensorBase):
                 return None
             if chunk:
                 buffer += chunk
-        if not buffer:
-            return None
-        if b"\xb5\x62" in buffer:
-            return "ubx"
-        if b"$" in buffer:
-            return "nmea"
-        return None
+        return sniff_protocol(bytes(buffer))
 
     def _read_nmea(self, stream) -> None:
-        """Lee NMEA con ``pynmea2`` (mismo enfoque que ``nmea_reader.py``)."""
+        """Lee NMEA con ``pynmea2``.
 
-        from pynmea2 import NMEAReader, ParseError
+        Se lee linea a linea y se parsea con ``pynmea2.parse()``, el mismo
+        enfoque que usa el ``train_navigation`` ya validado. No se usa ninguna
+        clase ``NMEAReader`` porque la version de ``pynmea2`` instalada en la
+        Raspberry (1.18.0) no la expone.
+        """
 
-        reader = NMEAReader(stream)
+        import pynmea2
+
         while not self._stop.is_set():
             try:
-                message = reader.read()
-            except ParseError:
-                continue
+                raw_line = stream.readline()
             except Exception as exc:
                 self._set_error(exc)
                 time.sleep(1.0)
                 continue
-            if message is None:
+
+            if not raw_line:
                 continue
+            if isinstance(raw_line, (bytes, bytearray)):
+                text = bytes(raw_line).decode("ascii", errors="ignore").strip()
+            else:
+                text = str(raw_line).strip()
+            if not text:
+                continue
+
+            try:
+                message = pynmea2.parse(text)
+            except pynmea2.ParseError:
+                # Puede ocurrir si se empieza a leer a mitad de una frase.
+                continue
+            except Exception as exc:
+                self._set_error(exc)
+                continue
+
             sentence = getattr(message, "sentence_type", "")
             if sentence == "GGA":
                 self._process_gga(message)

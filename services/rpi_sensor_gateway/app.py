@@ -40,7 +40,9 @@ from fastapi.responses import JSONResponse
 from .config import (
     GatewayConfig,
     Icm20948Config,
+    ICM20948_CANDIDATE_BUSES,
     NeoM8PConfig,
+    NEO_M8P_CANDIDATE_PORTS,
     ZedF9RConfig,
     load_config,
 )
@@ -55,17 +57,9 @@ __all__ = ["app", "create_app", "main"]
 
 LOGGER = logging.getLogger("rpi_sensor_gateway")
 
-#: Candidatos de puerto para el GNSS de respaldo.
-NEO_M8P_CANDIDATE_PORTS = (
-    "/dev/ttyS0",
-    "/dev/serial1",
-    "/dev/ttyUSB0",
-    "/dev/ttyUSB1",
-    "/dev/ttyACM0",
-)
+# Los candidatos de puerto del GNSS de respaldo y de bus I2C del ICM-20948
+# viven en ``config`` para que la Raspberry y la AGX usen las mismas listas.
 
-#: Candidatos de bus I2C para el ICM-20948.
-ICM20948_CANDIDATE_BUSES = (2, 1, 0, 3, 4, 5, 6, 7)
 
 
 class SensorGateway:

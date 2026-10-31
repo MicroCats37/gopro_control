@@ -25,9 +25,14 @@ __all__ = [
 ]
 
 #: Antigüedad máxima (s) para considerar que un fix sigue siendo válido.
-#: Un ZED-F9R a 1 Hz entrega un fix por segundo; 5 s de margen absorben un
-#: par de perdidas sin dar por bueno un fix congelado.
-MAX_FIX_AGE_S = 5.0
+#:
+#: El ZED-F9R de este tren entrega UBX-NAV-PVT cada **~6 s** (medido en
+#: hardware: 0,167 Hz), no a 1 Hz. Con un margen de 5 s el fix normal del
+#: receptor se descartaba siempre por caducado y la posición publicada
+#: acababa siempre en ``unavailable`` aunque el receptor tuviera un fix 3D
+#: válido. El margen debe cubrir el periodo real del receptor y seguir
+#: descartando un fix congelado.
+MAX_FIX_AGE_S = 10.0
 
 
 def is_valid_fix(fix: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:

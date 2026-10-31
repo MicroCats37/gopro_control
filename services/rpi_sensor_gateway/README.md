@@ -69,6 +69,26 @@ no se puede alinear con el vídeo con la misma confianza.
 * **No se borra nada al entregar**: el borrado solo ocurre por retención
   (`RETENTION_SECONDS`, `0` desactiva el borrado).
 
+## Uarts y alias del device tree
+
+La Raspberry tiene dos UART y **el UART es exclusivo**: dos procesos no
+pueden abrir el mismo puerto a la vez.
+
+| Receptor | UART | Nodo estable | Alias con `dtoverlay=uart1` |
+| --- | --- | --- | --- |
+| ZED-F9R | mini UART (GPIO 14/15) | `/dev/ttyS0` | `/dev/serial1` |
+| NEO-M8P | PL011 (GPIO 10/11) | `/dev/ttyAMA0` | `/dev/serial0` |
+
+El overlay `uart1` **invierte** los alias `serial0` y `serial1` para no
+romper instalaciones antiguas: con él, `/dev/serial0` pasa a ser el PL011 y
+`/dev/serial1` el mini UART. Por eso el servicio usa los **nodos de
+dispositivo** (`/dev/ttyS0`, `/dev/ttyAMA0`) y no los alias: el nodo es el
+mismo en cualquier modelo y con cualquier overlay.
+
+El GNSS de respaldo además **excluye por dispositivo real** (no por cadena)
+el puerto que ya usa el ZED-F9R, así que un alias del mismo UART nunca se
+abre dos veces.
+
 ## UBX en el ZED-F9R
 
 El ZED-F9R viene con **solo NMEA** por UART: no responde a los POLL de UBX
@@ -94,13 +114,31 @@ publicaba el receptor tal como venía de fábrica.
 ## ICM-20948 y vibración
 
 El ICM se lee **en crudo** (enteros del sensor, sin filtrar) y se publica
-tal cual. Sobre la misma serie se calcula un resumen de la ventana reciente
-del eje Z:
+tal cual. Sobre la misma serie se calcula un resumen estadístico de la ventana
+reciente del eje Z:
 
 * `accel_z_mean`, `accel_z_rms`, `accel_z_peak`, `accel_z_peak_to_peak`.
 
 **No** se hace ningún análisis espectral (ni FFT, ni PSD): el análisis de
 frecuencia es trabajo de la AGX.
+
+El mapa de registros del ICM-20948 **no** es el del MPU-6050:
+
+| Registro | Dirección | Qué se configura |
+| --- | --- | --- |
+| `WHO_AM_I` | `0x00` | `0xEA` identifica al ICM-20948 (`0x12`, el ICM-20689, también se acepta) |
+| `ACCEL_CONFIG` | `0x19` | rango (±2 g) en los bits [2:0] y **tasa de salida** en los bits [7:5] |
+| `GYRO_CONFIG` | `0x1A` | rango (±250 °/s) en los bits [2:0] y **tasa de salida** en los bits [7:5] |
+| `PWR_MGMT_1` | `0x6B` | despertar el sensor |
+| `PWR_MGMT_2` | `0x6C` | habilitar acelerómetro y giroscopio |
+| `ACCEL_XOUT_H` | `0x3B` | bloque de 14 bytes: accel (6), temperatura (2), gyro (6), big-endian |
+
+`0x1B` y `0x1C` son `GYRO_CONFIG2` y `ACCEL_CONFIG2`, **no** el rango ni la
+tasa. Y si la tasa de salida (ODR) vale 0, el sensor no emite ninguna muestra
+y los registros de datos se leen a cero aunque el cableado sea correcto. El
+servicio elige siempre el ODR más lento que cubre `ICM20948_READ_RATE_HZ`
+(1 = 32 Hz, 2 = 64 Hz, 3 = 100 Hz, 4 = 125 Hz, 5 = 250 Hz, 6 = 500 Hz,
+7 = 1 kHz) y publica el valor en `/imu/status` (`odr_code`, `odr_hz`).
 
 ## Configuración
 
@@ -108,7 +146,7 @@ frecuencia es trabajo de la AGX.
 | --- | --- | --- |
 | `RPI_GATEWAY_HOST` | `0.0.0.0` | dirección de escucha |
 | `RPI_GATEWAY_PORT` | `9000` | puerto de escucha |
-| `ZED_F9R_PORT` | `/dev/serial0` | UART del ZED-F9R |
+| `ZED_F9R_PORT` | `/dev/ttyS0` | UART del ZED-F9R (mini UART) |
 | `ZED_F9R_BAUD` | `38400` | baud del ZED-F9R |
 | `NEO_M8P_PORT` | (auto) | UART del GNSS de respaldo; si se deja vacío se descubre |
 | `NEO_M8P_BAUD` | `9600` | baud del GNSS de respaldo |
@@ -121,6 +159,13 @@ frecuencia es trabajo de la AGX.
 | `RETENTION_SECONDS` | `3600` | retención de la tabla (`0` = sin borrado) |
 | `REPLAY_LIMIT` | `500` | máximo de muestras reenviadas al conectar |
 
+El GNSS de respaldo se busca entre `/dev/ttyAMA0`, `/dev/serial0`,
+`/dev/ttyUSB0`, `/dev/ttyUSB1` y `/dev/ttyACM0`, excluyendo el UART del
+ZED-F9R. El protocolo se deduce **validando los checksums**: una frase NMEA
+solo cuenta si su checksum XOR coincide y una trama UBX solo cuenta si su
+checksum de Fletcher es correcto, así que el ruido de un baud incorrecto no
+se confunde con tráfico GNSS.
+
 ## Despliegue en la Raspberry
 
 ```sh
@@ -128,6 +173,19 @@ frecuencia es trabajo de la AGX.
 cd /home/pi/rpi_sensor_gateway
 ./run_gateway.sh --daemon      # log en ./logs/gateway.log
 ```
+
+Como servicio systemd (unidad en `rpi-sensor-gateway.service`):
+
+```sh
+sudo cp services/rpi_sensor_gateway/rpi-sensor-gateway.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now rpi-sensor-gateway
+sudo systemctl restart rpi-sensor-gateway
+```
+
+La unidad arranca el gateway como `pi` desde `/home/pi/rpi_sensor_gateway`, en
+`0.0.0.0:9000`, y reinicia el servicio siempre (`Restart=always`).
+
 
 ## Pruebas
 

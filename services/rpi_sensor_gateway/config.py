@@ -50,9 +50,13 @@ __all__ = [
 
 #: Candidatos por defecto para el GNSS de respaldo. Se descartan los que ya
 #: estén en uso por el ZED-F9R (el UART es exclusivo).
+#:
+#: ``/dev/ttyAMA0`` (PL011, GPIO 10/11) es el UART secundario de la
+#: Raspberry; ``/dev/serial0`` es su alias cuando el device tree trae el
+#: overlay ``uart1``, que invierte los alias ``serial0``/``serial1``.
 NEO_M8P_CANDIDATE_PORTS: Tuple[str, ...] = (
-    "/dev/ttyS0",
-    "/dev/serial1",
+    "/dev/ttyAMA0",
+    "/dev/serial0",
     "/dev/ttyUSB0",
     "/dev/ttyUSB1",
     "/dev/ttyACM0",
@@ -103,7 +107,12 @@ def _env_bool(name: str, default: bool) -> bool:
 class ZedF9RConfig:
     """UART del ZED-F9R (SparkFun, u-blox ZED-F9R)."""
 
-    port: str = "/dev/serial0"
+    #: El ZED-F9R esta cableado al mini UART (GPIO 14/15), cuyo nodo estable
+    #: es ``/dev/ttyS0``. ``/dev/serial0`` solo apunta ahi si el device tree
+    #: **no** trae el overlay ``uart1``: con ese overlay los alias se
+    #: invierten y ``/dev/serial0`` pasa a ser el PL011 (``/dev/ttyAMA0``),
+    #: que es donde esta el GNSS de respaldo.
+    port: str = "/dev/ttyS0"
     baud: int = 38400
     #: Mensajes UBX que hay que habilitar por CFG-MSG al arrancar.
     #: Son de capa RAM: un reinicio del receptor los revierte.
@@ -171,7 +180,7 @@ def load_config() -> GatewayConfig:
         retention_seconds=_env_float("RETENTION_SECONDS", 3600.0),
         replay_limit=_env_int("REPLAY_LIMIT", 500),
         zed=ZedF9RConfig(
-            port=_env_str("ZED_F9R_PORT", "/dev/serial0"),
+            port=_env_str("ZED_F9R_PORT", "/dev/ttyS0"),
             baud=_env_int("ZED_F9R_BAUD", 38400),
             enable_ubx=_env_bool("ZED_F9R_ENABLE_UBX", True),
         ),

@@ -1,0 +1,30 @@
+[Unit]
+Description=Raspberry sensor gateway (ZED-F9R, NEO-M8P, ICM-20948)
+Documentation=https://github.com/Rviena/gopro_control/tree/feature/edge-agx-architecture/services/rpi_sensor_gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=dialout
+SupplementaryGroups=dialout i2c
+WorkingDirectory=/home/pi/rpi_sensor_gateway
+Environment=PYTHONPATH=/home/pi/rpi_sensor_gateway
+Environment=PYTHONUNBUFFERED=1
+Environment=SQLITE_PATH=/home/pi/rpi_sensor_gateway/data/telemetry.db
+# El ZED-F9R esta cableado al mini UART (GPIO 14/15). Con el overlay
+# ``uart1`` el alias /dev/serial0 apunta al PL011 del GNSS de respaldo, asi
+# que se usa el nodo estable del dispositivo.
+Environment=ZED_F9R_PORT=/dev/ttyS0
+Environment=ZED_F9R_BAUD=38400
+ExecStart=/usr/bin/python3 -m uvicorn services.rpi_sensor_gateway.app:app --host 0.0.0.0 --port 9000
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
