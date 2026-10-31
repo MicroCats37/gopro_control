@@ -53,3 +53,17 @@ transmitido (`http://10.42.0.1:8000` en el enlace privado).
 ## Nota
 
 La NX no es el servidor final del sistema. No debe almacenar permanentemente los videos descargados ni ejecutar la fusión final de sensores/video.
+
+## Sobre temporal hacia la AGX
+
+El bridge de sensores añade a cada muestra, sin tocar el timestamp original:
+
+- `source_utc_ns`: UTC del sensor (se conserva).
+- `utc_ns`: igual a `source_utc_ns`; nunca la hora de llegada.
+- `nx_received_utc_ns`: instante de recepción en la NX.
+- `monotonic_ns` y `timestamp_source`: se copian del bloque `timestamp`.
+- `sample_id` y `delivery_mode`: se conservan tal cual.
+
+La AGX añade `agx_received_utc_ns` y persiste con timestamp
+`source_utc_ns`. `nx_received_utc_ns` y `agx_received_utc_ns` solo se usan
+para medir latencias.

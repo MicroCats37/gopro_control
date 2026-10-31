@@ -2,13 +2,27 @@ import asyncio
 import hashlib
 import os
 import re
+import shutil
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 import httpx
 
 from services.agx_core.nx_client import NXGatewayClient
+from services.agx_core.telemetry_store import (
+    MEASUREMENTS,
+    InfluxStore,
+    run_writer,
+)
 from services.telemetry.api import (
     frames_path_for,
     get_frame_telemetry,
@@ -22,6 +36,7 @@ from services.telemetry.gpmf import GpmfError
 from services.telemetry.pipeline import process_video
 
 nx = NXGatewayClient()
+telemetry_store = InfluxStore()
 
 # Raíz de almacenamiento de media en la AGX.
 # "/data" es root-only en esta AGX, así que el valor real de despliegue
@@ -39,14 +54,34 @@ def media_root() -> Path:
     ).expanduser()
 
 
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    """Arranca el writer de telemetría mientras viva la API."""
+
+    writer_task = None
+    if telemetry_store.enabled:
+        writer_task = asyncio.create_task(run_writer(nx, telemetry_store))
+    try:
+        yield
+    finally:
+        if writer_task is not None:
+            writer_task.cancel()
+            try:
+                await writer_task
+            except asyncio.CancelledError:
+                pass
+
+
 app = FastAPI(
     title="AGX Core API",
-    version="0.1.0",
+    version="0.2.0",
     description=(
         "API central del sistema. El frontend debe consumir esta API; "
         "la AGX orquesta la NX, MediaMTX, IA, almacenamiento y fusión futura."
     ),
+    lifespan=lifespan,
 )
+app.state.telemetry_store = telemetry_store
 
 
 async def _proxy(method: str, path: str):
@@ -463,6 +498,133 @@ async def media_frame_telemetry(
 @app.get("/api/v1/sensors/health")
 async def sensors_health():
     return await _proxy("GET", "/api/v1/sensors/health")
+
+
+# ---------------------------------------------------------------------------
+# Historial de telemetría persistida en InfluxDB (instancia propia 8087).
+# El timestamp de cada item es siempre source_utc_ns, nunca la recepción.
+# ---------------------------------------------------------------------------
+
+def _telemetry_store(request: Request) -> InfluxStore:
+    store = getattr(request.app.state, "telemetry_store", None)
+    if store is None:
+        raise HTTPException(
+            status_code=503,
+            detail="persistencia de telemetría no inicializada",
+        )
+    return store
+
+
+@app.get("/api/v1/history/{measurement}")
+async def telemetry_history(
+    measurement: str,
+    request: Request,
+    from_ns: int | None = Query(None, ge=0),
+    to_ns: int | None = Query(None, ge=0),
+    limit: int = Query(500, ge=1, le=5000),
+):
+    if measurement not in MEASUREMENTS:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"measurement inválido: {measurement}. "
+                f"Válidos: {', '.join(MEASUREMENTS)}"
+            ),
+        )
+    if from_ns is not None and to_ns is not None and from_ns > to_ns:
+        raise HTTPException(
+            status_code=400,
+            detail="from_ns no puede ser mayor que to_ns",
+        )
+
+    store = _telemetry_store(request)
+    if not store.enabled:
+        raise HTTPException(
+            status_code=503,
+            detail="InfluxDB no configurado (falta INFLUX_TOKEN)",
+        )
+
+    try:
+        items = await store.history(
+            measurement,
+            from_ns=from_ns,
+            to_ns=to_ns,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"InfluxDB query falló: {type(exc).__name__}: {exc}",
+        ) from exc
+
+    return {
+        "ok": True,
+        "measurement": measurement,
+        "from_ns": from_ns,
+        "to_ns": to_ns,
+        "limit": limit,
+        "count": len(items),
+        "items": items,
+    }
+
+
+@app.get("/api/v1/storage/status")
+async def storage_status(request: Request):
+    store = _telemetry_store(request)
+    influx = await store.health()
+    bucket = await store.bucket_info()
+    counts = await store.counts()
+
+    root = media_root()
+    try:
+        root_exists = root.is_dir()
+    except OSError:
+        root_exists = False
+
+    probe = root
+    if not root_exists:
+        probe = root.parent
+    disk: dict = {"path": str(probe)}
+    try:
+        usage = shutil.disk_usage(probe)
+        disk.update(
+            {
+                "total_bytes": usage.total,
+                "used_bytes": usage.used,
+                "free_bytes": usage.free,
+            }
+        )
+    except OSError as exc:
+        if probe != root.parent:
+            probe = root.parent
+            try:
+                usage = shutil.disk_usage(probe)
+                disk = {
+                    "path": str(probe),
+                    "total_bytes": usage.total,
+                    "used_bytes": usage.used,
+                    "free_bytes": usage.free,
+                }
+            except OSError as nested:
+                disk = {"path": str(probe), "error": str(nested)}
+        else:
+            disk = {"path": str(probe), "error": str(exc)}
+
+    return {
+        "ok": True,
+        "service": "agx-core",
+        "influx": influx,
+        "bucket": bucket,
+        "counts": counts,
+        "writer": store.stats.to_dict(),
+        "media": {
+            "root": str(root),
+            "exists": root_exists,
+            "disk": disk,
+        },
+    }
 
 
 @app.websocket("/ws/cameras")
