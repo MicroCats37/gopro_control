@@ -1774,6 +1774,33 @@ class GoProManager:
             # 4. PREPARAR COMANDO FFmpeg
             # ====================================================
 
+            # ------------------------------------------------
+            # Entrada UDP
+            # ------------------------------------------------
+            #
+            # GoPro enviará MPEG-TS mediante UDP a este puerto.
+            #
+            # El host de la URL NO decide el bind: FFmpeg escucha en
+            # la wildcard (0.0.0.0) salvo que se le pase "localaddr".
+            # Sin eso, dos cámaras en el mismo puerto chocan con
+            # "Address already in use" y una de ellas se queda sin stream.
+            #
+            # Cada cámara se ata a la interfaz USB que la sirve
+            # (local_ip viene de config/cameras.json, no está en el código).
+
+            udp_params = [
+                "overrun_nonfatal=1",
+                "fifo_size=50000000",
+            ]
+
+            if self.local_ip:
+                udp_params.insert(0, f"localaddr={self.local_ip}")
+
+            stream_input = (
+                f"udp://{self.local_ip or '0.0.0.0'}:{self.stream_udp_port}"
+                f"?{'&'.join(udp_params)}"
+            )
+
             ffmpeg_command = [
                 ffmpeg_bin,
 
@@ -1788,18 +1815,8 @@ class GoProManager:
                 "-fflags",
                 "nobuffer",
 
-                # ------------------------------------------------
-                # Entrada
-                # ------------------------------------------------
-                #
-                # GoPro enviará MPEG-TS mediante UDP a este puerto.
-                #
                 "-i",
-                (
-                    f"udp://{self.local_ip or '0.0.0.0'}:{self.stream_udp_port}"
-                    "?overrun_nonfatal=1"
-                    "&fifo_size=50000000"
-                ),
+                stream_input,
 
                 # Seleccionamos únicamente el primer stream
                 # de video de la GoPro.
