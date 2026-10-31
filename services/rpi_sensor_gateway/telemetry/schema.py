@@ -1,0 +1,166 @@
+"""Contrato de telemetría del gateway de sensores de la Raspberry.
+
+Este módulo fija la forma exacta del JSON que viaja por ``/ws/telemetry`` y
+que consume la AGX. La estructura es **exactamente**::
+
+    {
+      "timestamp": {
+        "utc_ns": int,
+        "utc_iso": str,
+        "monotonic_ns": int,
+        "source_timestamp": float | str | None,
+        "timestamp_source": str
+      },
+      "position": {
+        "lat": float | None,
+        "lon": float | None,
+        "alt_m": float | None,
+        "speed_mps": float | None,
+        "heading_deg": float | None,
+        "source": str,
+        "method": str,
+        "quality": {...}
+      },
+      "zed_f9r": {...},
+      "neo_m8p": {...},
+      "icm20948": {...}
+    }
+
+Los valores de ``position.source`` y ``position.method`` son los mismos que
+usa el contrato de la AGX (``services/telemetry/schema.py``):
+
+* ``source``: ``zed_f9r``, ``neo_m8p_backup`` o ``unavailable``.
+* ``method``: ``direct`` o ``unavailable``.
+
+``inertial_estimate`` **no** se emite: la Raspberry no calcula posición
+inercial. La regla de selección es puramente "GNSS válido", implementada en
+:mod:`services.rpi_sensor_gateway.telemetry.position`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Dict, Optional
+
+__all__ = [
+    "AccelSource",
+    "GyroSource",
+    "PositionMethod",
+    "PositionSource",
+    "PositionQuality",
+    "SampleTiming",
+    "TimestampSource",
+]
+
+
+class PositionSource(str, Enum):
+    """De dónde sale la posición publicada."""
+
+    ZED_F9R = "zed_f9r"
+    NEO_M8P_BACKUP = "neo_m8p_backup"
+    UNAVAILABLE = "unavailable"
+
+
+class PositionMethod(str, Enum):
+    """Cómo se obtuvo la posición publicada."""
+
+    DIRECT = "direct"
+    UNAVAILABLE = "unavailable"
+
+
+class TimestampSource(str, Enum):
+    """De dónde sale el instante UTC de la muestra."""
+
+    #: UTC del propio GNSS (preferido: es la clave de fusión en la AGX).
+    GNSS = "gnss"
+    #: Reloj del sistema, porque ningún GNSS entregó un UTC válido.
+    SYSTEM = "system"
+
+
+class AccelSource(str, Enum):
+    """Origen de la aceleración."""
+
+    ZED_F9R = "zed_f9r"
+    ICM20948 = "icm20948"
+
+
+class GyroSource(str, Enum):
+    """Origen del giroscopio."""
+
+    ICM20948 = "icm20948"
+
+
+@dataclass(frozen=True)
+class PositionQuality:
+    """Calidad de la posición publicada.
+
+    Se serializa como diccionario dentro de ``position.quality``.
+    """
+
+    valid: bool = False
+    fix_type: int = 0
+    fix_type_name: str = "NO FIX"
+    num_sv: int = 0
+    h_acc_m: Optional[float] = None
+    v_acc_m: Optional[float] = None
+    hdop: Optional[float] = None
+    #: Antigüedad del fix más reciente, en segundos.
+    age_s: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "valid": self.valid,
+            "fix_type": self.fix_type,
+            "fix_type_name": self.fix_type_name,
+            "num_sv": self.num_sv,
+            "h_acc_m": self.h_acc_m,
+            "v_acc_m": self.v_acc_m,
+            "hdop": self.hdop,
+            "age_s": self.age_s,
+        }
+
+
+@dataclass(frozen=True)
+class SampleTiming:
+    """Timestamps obligatorios de una muestra.
+
+    ``utc_ns``
+        Instante absoluto en UTC (ns desde epoch). Es la clave de fusión en
+        la AGX: el vídeo, el GPMF y los sensores se unen **por instante**, nunca
+        por índice de muestra.
+    ``utc_iso``
+        El mismo instante en ISO-8601, para consumo humano y logs.
+    ``monotonic_ns``
+        Reloj monotónico del emisor (ns). Detecta Lost Events del reloj de
+        pared, que el UTC no revela porque NTP puede moverlo.
+    ``source_timestamp``
+        Marca temporal original tal cual la publica el sensor.
+    ``timestamp_source``
+        De dónde salió ``utc_ns``: ``gnss`` o ``system``.
+    """
+
+    utc_ns: int
+    utc_iso: str
+    monotonic_ns: int
+    source_timestamp: Optional[Any]
+    timestamp_source: TimestampSource
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "utc_ns": self.utc_ns,
+            "utc_iso": self.utc_iso,
+            "monotonic_ns": self.monotonic_ns,
+            "source_timestamp": self.source_timestamp,
+            "timestamp_source": self.timestamp_source.value,
+        }
+
+
+#: Claves que todo payload de telemetría debe llevar en la raíz.
+TELEMETRY_ROOT_KEYS = ("timestamp", "position", "zed_f9r", "neo_m8p", "icm20948")
+
+
+def empty_sensor_payload() -> Dict[str, Any]:
+    """Payload vacío de un sensor que no ha-reported nada todavía."""
+
+    return {"available": False, "reason": "no_data"}

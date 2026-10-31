@@ -15,8 +15,12 @@ class RaspberrySensorBridge:
     """
 
     def __init__(self) -> None:
-        self.http_base = os.getenv("RASPBERRY_HTTP_BASE", "http://192.168.50.10:9000").rstrip("/")
-        self.ws_url = os.getenv("RASPBERRY_WS_URL", "ws://192.168.50.10:9000/ws/telemetry")
+        # La Raspberry vive en el enlace privado NX <-> Raspberry
+        # (10.43.0.0/24: NX eth0 10.43.0.1, Raspberry 10.43.0.2).
+        # Estos defaults coinciden con config/system.example.env; el entorno
+        # manda por encima de ellos.
+        self.http_base = os.getenv("RASPBERRY_HTTP_BASE", "http://10.43.0.2:9000").rstrip("/")
+        self.ws_url = os.getenv("RASPBERRY_WS_URL", "ws://10.43.0.2:9000/ws/telemetry")
 
     async def health(self) -> dict[str, Any]:
         try:
