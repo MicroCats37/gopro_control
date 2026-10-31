@@ -48,6 +48,10 @@ class GoProManager:
 
         self.stream_udp_port = 8554
         self.stream_rtsp_url = "rtsp://127.0.0.1:8554/gopro"
+
+        # IP local de la interfaz USB a la que está conectada esta cámara.
+        # Si es None, FFmpeg escucha en la wildcard (0.0.0.0).
+        self.local_ip = None
         
         MEDIA_DIR.mkdir(parents=True, exist_ok=True)
         GPMF_DIR.mkdir(parents=True, exist_ok=True)
@@ -1792,7 +1796,7 @@ class GoProManager:
                 #
                 "-i",
                 (
-                    f"udp://0.0.0.0:{self.stream_udp_port}"
+                    f"udp://{self.local_ip or '0.0.0.0'}:{self.stream_udp_port}"
                     "?overrun_nonfatal=1"
                     "&fifo_size=50000000"
                 ),
@@ -1848,9 +1852,9 @@ class GoProManager:
                     # No necesitamos stdout.
                     stdout=asyncio.subprocess.DEVNULL,
 
-                    # stderr sí se conserva para poder mostrar
-                    # errores útiles si FFmpeg falla.
-                    stderr=asyncio.subprocess.PIPE,
+                    # stderr se hereda de la API (log de uvicorn) para
+                    # poder ver los errores útiles si FFmpeg falla.
+                    stderr=None,
                 )
             )
 
@@ -2111,8 +2115,12 @@ class GoProManager:
                 and self.ffmpeg_process.returncode is None
             )
 
+            # No decimos "streaming" si FFmpeg ya no está vivo:
+            # si el proceso muere, el estado queda obsoleto.
+            streaming = bool(self.streaming and ffmpeg_running)
+
             return {
-                "streaming": self.streaming,
+                "streaming": streaming,
                 "ffmpeg_running": ffmpeg_running,
                 "udp_port": self.stream_udp_port,
                 "rtsp_publish": self.stream_rtsp_url,

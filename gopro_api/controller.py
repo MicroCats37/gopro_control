@@ -34,6 +34,9 @@ class CameraController(GoProManager):
 
         stream = config.get("stream", {})
         self.stream_udp_port = int(stream.get("udp_port", 8554))
+        # IP local de la interfaz USB de esta cámara. Cada GoPro tiene la
+        # suya, así cada preview entra por su propia interfaz y no se mezclan.
+        self.local_ip = stream.get("local_ip") or stream.get("usb_host_ip")
         self.mediamtx_path = stream.get("mediamtx_path", f"gopro_{camera_id}")
 
         # MediaMTX vive en la AGX. Estas variables permiten cambiar IP sin
@@ -66,6 +69,7 @@ class CameraController(GoProManager):
             "streaming": self.streaming,
             "stream": {
                 "udp_port": self.stream_udp_port,
+                "local_ip": self.local_ip,
                 "mediamtx_path": self.mediamtx_path,
                 "rtsp_publish": self.stream_rtsp_url,
                 "mediamtx_api": self.mediamtx_api_url,
@@ -215,12 +219,17 @@ class CameraController(GoProManager):
                 and self.ffmpeg_process.returncode is None
             )
 
+            # "streaming" solo es cierto si FFmpeg sigue vivo:
+            # si el proceso muere, el estado anterior queda obsoleto.
+            streaming = bool(self.streaming and ffmpeg_running)
+
             return {
                 "camera_id": self.camera_id,
                 "serial": self.serial,
-                "streaming": self.streaming,
+                "streaming": streaming,
                 "ffmpeg_running": ffmpeg_running,
                 "udp_port": self.stream_udp_port,
+                "local_ip": self.local_ip,
                 "mediamtx_path": self.mediamtx_path,
                 "rtsp_publish": self.stream_rtsp_url,
                 "mediamtx_api": self.mediamtx_api_url,

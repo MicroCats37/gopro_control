@@ -9,6 +9,7 @@
     "role": "stream_record",
     "stream": {
       "udp_port": 8554,
+      "local_ip": "172.25.104.52",
       "mediamtx_path": "gopro_cam1"
     }
   },
@@ -21,7 +22,8 @@
     "firmware": "01.62",
     "role": "stream_record",
     "stream": {
-      "udp_port": 8555,
+      "udp_port": 8554,
+      "local_ip": "172.21.100.52",
       "mediamtx_path": "gopro_cam2"
     }
   },
