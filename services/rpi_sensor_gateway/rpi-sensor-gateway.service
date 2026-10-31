@@ -13,11 +13,11 @@ WorkingDirectory=/home/pi/rpi_sensor_gateway
 Environment=PYTHONPATH=/home/pi/rpi_sensor_gateway
 Environment=PYTHONUNBUFFERED=1
 Environment=SQLITE_PATH=/home/pi/rpi_sensor_gateway/data/telemetry.db
-# El ZED-F9R esta cableado a GPIO 14/15. Con dtoverlay=uart1 en sus pines
-# por defecto (14/15), el mini UART es /dev/ttyS0. Si se mueve uart1 a
-# 32/33 para liberar GPIO 14/15, el ZED pasa a /dev/ttyAMA0 y hay que
-# cambiar esta linea.
-Environment=ZED_F9R_PORT=/dev/ttyS0
+Environment=RPI_TELEMETRY_RETENTION_SECONDS=43200
+# En esta Raspberry el overlay uart1 esta en GPIO 32/33, asi que el PL011
+# queda en GPIO 14/15 como /dev/ttyAMA0. La identificacion real se valida
+# en caliente con UBX-MON-VER (MOD=ZED-F9R), no por el nombre del puerto.
+Environment=ZED_F9R_PORT=/dev/ttyAMA0
 Environment=ZED_F9R_BAUD=38400
 ExecStart=/usr/bin/python3 -m uvicorn services.rpi_sensor_gateway.app:app --host 0.0.0.0 --port 9000
 Restart=always

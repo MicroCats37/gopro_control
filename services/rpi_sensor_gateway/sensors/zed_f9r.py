@@ -158,6 +158,8 @@ class ZedF9RSensor(SensorBase):
         self._esf_ins: Optional[Dict[str, Any]] = None
         self._nmea_gga: Optional[Dict[str, Any]] = None
         self._nmea_rmc: Optional[Dict[str, Any]] = None
+        self._mon_ver: Optional[Dict[str, Any]] = None
+        self._mon_ver_polled_at: Optional[float] = None
 
         self._ubx_enabled: Dict[str, bool] = {}
         self._ubx_nacked: List[str] = []
@@ -232,6 +234,30 @@ class ZedF9RSensor(SensorBase):
                 self._ubx_enabled[label] = False
             time.sleep(0.05)
 
+        # La identificación del receptor se hace siempre por MON-VER, nunca
+        # por el nombre del puerto ni por el modelo esperado.
+        self._poll_mon_ver(stream)
+
+    def _poll_mon_ver(self, stream) -> None:
+        """Pide UBX-MON-VER para identificar el receptor."""
+
+        from pyubx2 import POLL, UBXMessage
+
+        try:
+            stream.write(UBXMessage("MON", "MON-VER", POLL).serialize())
+            stream.flush()
+            self._mon_ver_polled_at = time.monotonic()
+        except Exception:
+            return
+
+    def _handle_mon_ver(self, message) -> None:
+        """Guarda la identidad real del receptor (MON-VER)."""
+
+        payload = _parse_mon_ver(message)
+        with self._lock:
+            self._mon_ver = payload
+            self._ubx_seen = True
+
     def _handle_ack_ack(self, message) -> None:
         """ACK del receptor: el mensaje pendiente quedó habilitado."""
 
@@ -259,6 +285,10 @@ class ZedF9RSensor(SensorBase):
         reader = UBXReader(stream, protfilter=UBX_PROTOCOL | NMEA_PROTOCOL)
 
         while not self._stop.is_set():
+            if self._mon_ver is None:
+                last_poll = self._mon_ver_polled_at or 0.0
+                if time.monotonic() - last_poll > 30.0:
+                    self._poll_mon_ver(stream)
             try:
                 _, parsed = reader.read()
             except Exception as exc:
@@ -522,11 +552,16 @@ class ZedF9RSensor(SensorBase):
             enabled = dict(self._ubx_enabled)
             nacked = list(self._ubx_nacked)
             seen = self._ubx_seen
+            mon_ver = dict(self._mon_ver) if self._mon_ver else None
 
+        model = (mon_ver or {}).get("model")
         fix = self.fix()
         status: Dict[str, Any] = {
             "name": self.name,
-            "model": "ZED-F9R",
+            "role": "zed_f9r",
+            "model": model or "unidentified",
+            "detected": mon_ver is not None,
+            "mon_ver": mon_ver,
             "available": nav is not None or self.running,
             "running": self.running,
             "error": self._error,
@@ -547,6 +582,44 @@ class ZedF9RSensor(SensorBase):
             status["fusion_mode_name"] = esf_status.get("fusion_mode_name")
             status["external_speed_input"] = esf_status.get("external_speed_input")
         return status
+
+
+def _as_text(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("ascii", errors="ignore").strip("\x00 ")
+    return str(value).strip("\x00 ")
+
+
+def _parse_mon_ver(message: Any) -> Dict[str, Any]:
+    """Normaliza UBX-MON-VER a un diccionario estable."""
+
+    extensions = []
+    for index in range(1, 32):
+        text = _as_text(getattr(message, "extension_%02d" % index, None))
+        if text:
+            extensions.append(text)
+
+    model = None
+    firmware = None
+    protocol_version = None
+    for extension in extensions:
+        if extension.startswith("MOD="):
+            model = extension.split("=", 1)[1].strip() or None
+        elif extension.startswith("FWVER="):
+            firmware = extension.split("=", 1)[1].strip() or None
+        elif extension.startswith("PROTVER="):
+            protocol_version = extension.split("=", 1)[1].strip() or None
+
+    return {
+        "sw_version": _as_text(getattr(message, "swVersion", None)),
+        "hw_version": _as_text(getattr(message, "hwVersion", None)),
+        "extensions": extensions,
+        "model": model,
+        "firmware": firmware,
+        "protocol_version": protocol_version,
+    }
 
 
 def _scaled(value: Optional[float], divisor: float) -> Optional[float]:

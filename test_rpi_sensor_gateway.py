@@ -39,6 +39,10 @@ from services.rpi_sensor_gateway.config import (
 from services.rpi_sensor_gateway.sensors.icm20948 import Icm20948Sensor, _s16
 from services.rpi_sensor_gateway.sensors.neo_m8p import NeoM8PSensor
 from services.rpi_sensor_gateway.storage.sqlite_store import SqliteStore
+from services.rpi_sensor_gateway.telemetry.clock import (
+    ClockSyncMonitor,
+    parse_chrony_tracking,
+)
 from services.rpi_sensor_gateway.telemetry.position import (
     MAX_FIX_AGE_S,
     build_position,
@@ -601,6 +605,37 @@ class ApiEndpointsTest(unittest.TestCase):
         self.assertEqual(status["pending_records"], 0)
         self.assertEqual(status["delivered_records"], 6)
 
+    def test_ws_drains_a_backlog_larger_than_one_batch(self):
+        total = 1201
+        for index in range(total):
+            self.gateway.store.store(
+                1000 + index,
+                2000 + index,
+                "zed_f9r",
+                {"timestamp": {"utc_ns": 1000 + index}},
+                delivered=False,
+            )
+
+        with self.client.websocket_connect("/ws/telemetry") as websocket:
+            replayed = [websocket.receive_json() for _ in range(total)]
+            self.assertTrue(
+                all(message["delivery_mode"] == "replay" for message in replayed)
+            )
+            self.assertEqual(
+                [message["timestamp"]["utc_ns"] for message in replayed],
+                [1000 + index for index in range(total)],
+            )
+
+            live_sample = self.gateway.build_sample()
+            self.client.portal.call(self.gateway._publish, live_sample)
+            live = websocket.receive_json()
+            self.assertEqual(live["delivery_mode"], "live")
+
+        status = self.client.get("/storage/status").json()
+        self.assertEqual(status["pending_records"], 0)
+        self.assertEqual(status["delivered_records"], total + 1)
+        self.assertGreaterEqual(self.gateway.replay_batches, 3)
+
 
 def time_now_ns():
     import time
@@ -633,14 +668,19 @@ class TelemetryPayloadTest(unittest.TestCase):
 
     def test_timestamp_block(self):
         timing = self.gateway.build_sample()["timestamp"]
-        self.assertEqual(
-            set(timing.keys()),
-            {"utc_ns", "utc_iso", "monotonic_ns", "source_timestamp", "timestamp_source"},
+        self.assertTrue(
+            {"utc_ns", "utc_iso", "monotonic_ns", "source_utc_ns",
+             "source_timestamp", "timestamp_source"}.issubset(timing.keys())
         )
         self.assertIsInstance(timing["utc_ns"], int)
+        self.assertIsInstance(timing["source_utc_ns"], int)
+        self.assertEqual(timing["source_utc_ns"], timing["utc_ns"])
         self.assertIsInstance(timing["monotonic_ns"], int)
         self.assertTrue(timing["utc_iso"].endswith("+00:00"))
-        self.assertIn(timing["timestamp_source"], ("gnss", "system"))
+        self.assertIn(
+            timing["timestamp_source"],
+            ("zed_gnss", "neo_gnss", "agx_synced_system", "system_holdover", "system"),
+        )
 
     def test_position_block(self):
         position = self.gateway.build_sample()["position"]
@@ -651,13 +691,131 @@ class TelemetryPayloadTest(unittest.TestCase):
 
     def test_system_timestamp_when_no_gnss_utc(self):
         timing = self.gateway.build_sample()["timestamp"]
-        self.assertEqual(timing["timestamp_source"], TimestampSource.SYSTEM.value)
+        self.assertIn(
+            timing["timestamp_source"],
+            (
+                TimestampSource.AGX_SYNCED_SYSTEM.value,
+                TimestampSource.SYSTEM_HOLDOVER.value,
+                TimestampSource.SYSTEM.value,
+            ),
+        )
+        self.assertIn("clock_sync", timing)
+        self.assertEqual(timing["source_utc_ns"], timing["utc_ns"])
 
     def test_payload_is_json_serialisable(self):
         blob = json.dumps(self.gateway.build_sample())
         self.assertIn('"zed_f9r"', blob)
         self.assertIn('"neo_m8p"', blob)
         self.assertIn('"icm20948"', blob)
+
+
+class TimestampHierarchyTest(unittest.TestCase):
+
+    SYNCED = """\
+Reference ID    : 0A2B0001 (10.43.0.1)
+Stratum         : 5
+System time     : 0.000078831 seconds slow of NTP time
+RMS offset      : 0.011102344 seconds
+Leap status     : Normal
+"""
+
+    HOLDOVER = """\
+Reference ID    : 00000000 ()
+Stratum         : 0
+System time     : 12.5 seconds fast of NTP time
+RMS offset      : 20.0 seconds
+Leap status     : Not synchronised
+"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config = load_config()
+        object.__setattr__(
+            self.config,
+            "sqlite_path",
+            os.path.join(self.tmp.name, "timing.db"),
+        )
+        self.gateway = SensorGateway(self.config)
+
+    def _timing(self, zed=None, neo=None, tracking=None):
+        self.gateway.clock = ClockSyncMonitor(
+            refresh_s=0.0,
+            runner=lambda: tracking,
+        )
+        return self.gateway._build_timing(zed, neo)
+
+    def test_zed_utc_has_priority_and_never_uses_reception_time(self):
+        zed = make_fix()
+        timing = self._timing(zed=zed, neo=make_fix(utc_ns=1793600000_000000000))
+        self.assertEqual(timing.timestamp_source, TimestampSource.ZED_GNSS)
+        self.assertEqual(timing.utc_anchor_ns, zed["utc_ns"])
+        self.assertEqual(
+            timing.utc_ns, zed["utc_ns"] + int(zed["age_s"] * 1_000_000_000)
+        )
+        self.assertEqual(timing.source_utc_ns, timing.utc_ns)
+        self.assertEqual(timing.source_timestamp, zed["source_timestamp"])
+
+    def test_gnss_utc_is_advanced_with_monotonic_age_for_10hz_samples(self):
+        first = self._timing(zed=make_fix(age_s=0.1))
+        second = self._timing(zed=make_fix(age_s=0.2))
+        self.assertEqual(first.timestamp_source, TimestampSource.ZED_GNSS)
+        self.assertEqual(
+            first.utc_ns,
+            make_fix()["utc_ns"] + 100_000_000,
+        )
+        self.assertEqual(
+            second.utc_ns - first.utc_ns,
+            100_000_000,
+        )
+        self.assertEqual(first.utc_anchor_ns, make_fix()["utc_ns"])
+        self.assertEqual(first.to_dict()["source_utc_ns"], first.utc_ns)
+
+    def test_gnss_timestamps_never_go_backwards(self):
+        first = self._timing(zed=make_fix(age_s=0.9))
+        second = self._timing(zed=make_fix(age_s=0.0))
+        self.assertGreater(second.utc_ns, first.utc_ns)
+
+    def test_neo_utc_is_the_fallback_when_the_zed_has_no_utc(self):
+        zed = make_fix(utc_ns=None, utc_valid=False)
+        neo = make_fix(utc_ns=1793611111_000000000)
+        timing = self._timing(zed=zed, neo=neo)
+        self.assertEqual(timing.timestamp_source, TimestampSource.NEO_GNSS)
+        self.assertEqual(timing.utc_anchor_ns, neo["utc_ns"])
+        self.assertEqual(
+            timing.utc_ns, neo["utc_ns"] + int(neo["age_s"] * 1_000_000_000)
+        )
+        self.assertEqual(timing.source_utc_ns, timing.utc_ns)
+
+    def test_synced_system_clock_is_explicit(self):
+        timing = self._timing(tracking=self.SYNCED)
+        self.assertEqual(
+            timing.timestamp_source, TimestampSource.AGX_SYNCED_SYSTEM
+        )
+        self.assertEqual(timing.to_dict()["clock_sync"]["status"], "synced")
+        self.assertEqual(timing.source_utc_ns, timing.utc_ns)
+
+    def test_unsynchronised_clock_is_reported_as_holdover(self):
+        timing = self._timing(tracking=self.HOLDOVER)
+        self.assertEqual(
+            timing.timestamp_source, TimestampSource.SYSTEM_HOLDOVER
+        )
+        self.assertEqual(timing.to_dict()["clock_sync"]["status"], "holdover")
+
+    def test_chrony_output_is_parsed(self):
+        state = parse_chrony_tracking(self.SYNCED)
+        self.assertIsNotNone(state)
+        self.assertTrue(state.synchronized)
+        self.assertEqual(state.reference, "10.43.0.1")
+        self.assertEqual(state.stratum, 5)
+        self.assertEqual(state.timestamp_source, "agx_synced_system")
+
+    def test_unavailable_chrony_falls_back_to_legacy_system(self):
+        timing = self._timing(tracking=None)
+        self.assertEqual(timing.timestamp_source, TimestampSource.SYSTEM)
+        self.assertEqual(
+            timing.to_dict()["clock_sync"]["evidence"], "chronyc_unavailable"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -942,6 +1100,11 @@ class Icm20948DriverTest(unittest.TestCase):
         self.assertEqual(status["bus"], 1)
         self.assertEqual(status["address"], "0x69")
         self.assertIsNone(status["error"])
+        self.assertGreaterEqual(status["reads"], status["successful_reads"])
+        self.assertEqual(status["read_errors"], 0)
+        self.assertEqual(status["error_rate"], 0.0)
+        self.assertEqual(status["recovery_count"], 0)
+        self.assertGreater(status["actual_sample_rate"], 0.0)
 
     def test_configures_the_icm20948_registers_with_an_active_output_rate(self):
         sensor = self._start([1.0])
@@ -1022,6 +1185,8 @@ class Icm20948DriverTest(unittest.TestCase):
         self.assertAlmostEqual(stats["accel_z_rms"], (1.125 ** 0.5), places=5)
         self.assertAlmostEqual(stats["accel_z_peak"], 1.5, places=6)
         self.assertAlmostEqual(stats["accel_z_peak_to_peak"], 1.5, places=6)
+        self.assertEqual(stats["accel_z_unit"], "g")
+        self.assertTrue(stats["raw_available"])
 
     def test_measures_the_sample_rate(self):
         sensor = self._start([1.0], read_rate_hz=100.0)
@@ -1194,23 +1359,68 @@ class NeoM8PUartExclusionTest(unittest.TestCase):
 # Defaults del gateway y unidad de systemd
 # ---------------------------------------------------------------------------
 
+class MonVerIdentificationTest(unittest.TestCase):
+
+    def test_zed_f9r_is_identified_by_mon_ver_not_by_port_name(self):
+        from services.rpi_sensor_gateway.sensors.zed_f9r import _parse_mon_ver
+
+        message = type("MonVer", (), {
+            "swVersion": b"EXT CORE 1.00 (500086)\x00",
+            "hwVersion": b"00190000\x00",
+            "extension_01": b"ROM BASE 0x118B2060\x00",
+            "extension_02": b"FWVER=HPS 1.00\x00",
+            "extension_03": b"PROTVER=33.00\x00",
+            "extension_04": b"MOD=ZED-F9R\x00",
+        })()
+        parsed = _parse_mon_ver(message)
+        self.assertEqual(parsed["model"], "ZED-F9R")
+        self.assertEqual(parsed["firmware"], "HPS 1.00")
+        self.assertEqual(parsed["protocol_version"], "33.00")
+
+    def test_neo_parser_reads_the_same_identity(self):
+        from services.rpi_sensor_gateway.sensors.neo_m8p import _parse_mon_ver
+
+        message = type("MonVer", (), {
+            "swVersion": b"ROM CORE 3.01 (107888)\x00",
+            "hwVersion": b"00080000\x00",
+            "extension_01": b"MOD=NEO-M8P-2\x00",
+            "extension_02": b"PROTVER=18.00\x00",
+        })()
+        parsed = _parse_mon_ver(message)
+        self.assertEqual(parsed["model"], "NEO-M8P-2")
+        self.assertEqual(parsed["protocol_version"], "18.00")
+
+
 class GatewayConfigDefaultsTest(unittest.TestCase):
 
     def setUp(self):
         self._saved = {name: os.environ.pop(name, None)
-                       for name in ("ZED_F9R_PORT", "NEO_M8P_PORT")}
+                       for name in (
+                           "ZED_F9R_PORT",
+                           "NEO_M8P_PORT",
+                           "RPI_TELEMETRY_RETENTION_SECONDS",
+                           "RETENTION_SECONDS",
+                       )}
 
     def tearDown(self):
         for name, value in self._saved.items():
             if value is not None:
                 os.environ[name] = value
 
-    def test_zed_defaults_to_the_mini_uart(self):
-        # El ZED-F9R esta cableado al mini UART (ttyS0). /dev/serial0 depende
-        # de los alias del device tree (dtoverlay=uart1 los invierte), asi que
-        # el default tiene que ser el nodo estable del dispositivo.
-        self.assertEqual(load_config().zed.port, "/dev/ttyS0")
+    def test_zed_defaults_to_the_pl011_uart(self):
+        # En esta Pi uart1 esta en GPIO 32/33 y el PL011 queda en 14/15 como
+        # /dev/ttyAMA0. La identidad se confirma con UBX-MON-VER.
+        self.assertEqual(load_config().zed.port, "/dev/ttyAMA0")
         self.assertEqual(load_config().zed.baud, 38400)
+
+    def test_retention_env_var_has_priority_over_the_legacy_name(self):
+        os.environ["RETENTION_SECONDS"] = "3600"
+        os.environ["RPI_TELEMETRY_RETENTION_SECONDS"] = "43200"
+        self.assertEqual(load_config().retention_seconds, 43200.0)
+
+    def test_legacy_retention_name_still_works(self):
+        os.environ["RETENTION_SECONDS"] = "1800"
+        self.assertEqual(load_config().retention_seconds, 1800.0)
 
     def test_neo_candidates_include_both_uarts_and_their_aliases(self):
         from services.rpi_sensor_gateway.config import NEO_M8P_CANDIDATE_PORTS

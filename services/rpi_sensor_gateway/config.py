@@ -30,8 +30,10 @@ Variables disponibles
 ``SAMPLE_RATE_HZ``
     Cadencia de publicación de muestras de telemetría.
 
-``RETENTION_SECONDS``
-    Retención de la tabla ``sensor_samples``. ``0`` desactiva el borrado.
+``RPI_TELEMETRY_RETENTION_SECONDS`` / ``RETENTION_SECONDS``
+    Retención de la tabla ``sensor_samples``. La variable con prefijo
+    ``RPI_TELEMETRY_`` tiene prioridad; ``RETENTION_SECONDS`` se mantiene por
+    compatibilidad. ``0`` desactiva el borrado.
 """
 
 from __future__ import annotations
@@ -111,12 +113,11 @@ def _env_bool(name: str, default: bool) -> bool:
 class ZedF9RConfig:
     """UART del ZED-F9R (SparkFun, u-blox ZED-F9R)."""
 
-    #: El ZED-F9R está cableado a GPIO 14/15. Con ``dtoverlay=uart1`` en sus
-    #: pines por defecto (14/15) el mini UART es ``/dev/ttyS0`` y el PL011
-    #: queda sin esos pines; por eso el nodo estable actual es ``ttyS0``.
-    #: Si se mueve ``uart1`` a 32/33 para liberar GPIO 14/15, el ZED pasa a
-    #: ``/dev/ttyAMA0`` y hay que ajustar ``ZED_F9R_PORT``.
-    port: str = "/dev/ttyS0"
+    #: El ZED-F9R está cableado a GPIO 14/15. En esta Raspberry el overlay
+    #: ``uart1`` está en 32/33, así que el PL011 queda en 14/15 como
+    #: ``/dev/ttyAMA0``. El servicio confirma la identidad con UBX-MON-VER;
+    #: ``ZED_F9R_PORT`` permite moverlo sin tocar código.
+    port: str = "/dev/ttyAMA0"
     baud: int = 38400
     #: Mensajes UBX que hay que habilitar por CFG-MSG al arrancar.
     #: Son de capa RAM: un reinicio del receptor los revierte.
@@ -157,7 +158,7 @@ class GatewayConfig:
     port: int = 9000
     sample_rate_hz: float = 10.0
     sqlite_path: str = ""
-    retention_seconds: float = 3600.0
+    retention_seconds: float = 43200.0
     #: Máximo de muestras pendientes que se reenvían al conectar un consumidor.
     replay_limit: int = 500
     zed: ZedF9RConfig = field(default_factory=ZedF9RConfig)
@@ -176,15 +177,19 @@ def load_config() -> GatewayConfig:
 
     neo_port = _env_str("NEO_M8P_PORT") or None
 
+    retention = _env_float("RPI_TELEMETRY_RETENTION_SECONDS", -1.0)
+    if retention < 0:
+        retention = _env_float("RETENTION_SECONDS", 43200.0)
+
     return GatewayConfig(
         host=_env_str("RPI_GATEWAY_HOST", "0.0.0.0"),
         port=_env_int("RPI_GATEWAY_PORT", 9000),
         sample_rate_hz=_env_float("SAMPLE_RATE_HZ", 10.0),
         sqlite_path=_env_str("SQLITE_PATH", default_sqlite),
-        retention_seconds=_env_float("RETENTION_SECONDS", 3600.0),
-        replay_limit=_env_int("REPLAY_LIMIT", 500),
+        retention_seconds=retention,
+        replay_limit=max(1, _env_int("REPLAY_LIMIT", 500)),
         zed=ZedF9RConfig(
-            port=_env_str("ZED_F9R_PORT", "/dev/ttyS0"),
+            port=_env_str("ZED_F9R_PORT", "/dev/ttyAMA0"),
             baud=_env_int("ZED_F9R_BAUD", 38400),
             enable_ubx=_env_bool("ZED_F9R_ENABLE_UBX", True),
         ),

@@ -111,6 +111,8 @@ class VibrationWindow:
                 "accel_z_rms": None,
                 "accel_z_peak": None,
                 "accel_z_peak_to_peak": None,
+                "accel_z_unit": "g",
+                "raw_available": True,
                 "window_s": self._window_s,
                 "window_samples": 0,
             }
@@ -125,6 +127,8 @@ class VibrationWindow:
             "accel_z_rms": round(rms, 6),
             "accel_z_peak": round(peak, 6),
             "accel_z_peak_to_peak": round(peak_to_peak, 6),
+            "accel_z_unit": "g",
+            "raw_available": True,
             "window_s": self._window_s,
             "window_samples": n,
         }

@@ -58,7 +58,8 @@ from .sensors.icm20948 import Icm20948Sensor
 from .sensors.neo_m8p import NeoM8PSensor
 from .sensors.zed_f9r import ZedF9RSensor
 from .storage.sqlite_store import SqliteStore
-from .telemetry.position import build_position
+from .telemetry.clock import ClockSyncMonitor
+from .telemetry.position import MAX_FIX_AGE_S, build_position
 from .telemetry.schema import (
     SampleTiming,
     TimestampSource,
@@ -81,6 +82,7 @@ class SensorGateway:
     def __init__(self, config: GatewayConfig) -> None:
         self.config = config
         self.store = SqliteStore(config.sqlite_path, config.retention_seconds)
+        self.clock = ClockSyncMonitor()
 
         self.zed = ZedF9RSensor(
             port=config.zed.port,
@@ -117,6 +119,11 @@ class SensorGateway:
         self.published = 0
         self.store_errors = 0
         self.broadcast_errors = 0
+        self.replay_samples = 0
+        self.replay_batches = 0
+        #: Último UTC emitido. Evita que una actualización de NAV-PVT con
+        #: latencia variable haga retroceder el instante de una muestra.
+        self._last_utc_ns: Optional[int] = None
 
     # ------------------------------------------------------------------
     # Ciclo de vida
@@ -169,8 +176,8 @@ class SensorGateway:
 
         position = build_position(zed_fix, neo_fix, now_mono)
 
-        # Timestamp: se prefiere el UTC del ZED-F9R; si no, el del sistema.
-        timing = self._build_timing(zed_fix)
+        # Jerarquía temporal: ZED -> NEO -> reloj sincronizado -> holdover.
+        timing = self._build_timing(zed_fix, neo_fix)
         sequence = next(self._sequence)
 
         return {
@@ -182,27 +189,70 @@ class SensorGateway:
             "icm20948": self._icm_payload(),
         }
 
-    def _build_timing(self, zed_fix: Optional[Dict[str, Any]]) -> SampleTiming:
+    def _build_timing(
+        self,
+        zed_fix: Optional[Dict[str, Any]],
+        neo_fix: Optional[Dict[str, Any]],
+    ) -> SampleTiming:
         monotonic_ns = time.monotonic_ns()
-        source_timestamp = None
 
-        if zed_fix is not None and zed_fix.get("utc_valid") and zed_fix.get("utc_ns"):
-            utc_ns = int(zed_fix["utc_ns"])
-            source = TimestampSource.GNSS
-            source_timestamp = zed_fix.get("source_timestamp")
-        else:
-            utc_ns = time.time_ns()
-            source = TimestampSource.SYSTEM
-            source_timestamp = datetime.now(timezone.utc).isoformat()
+        for fix, source in (
+            (zed_fix, TimestampSource.ZED_GNSS),
+            (neo_fix, TimestampSource.NEO_GNSS),
+        ):
+            if fix is None or not fix.get("utc_valid") or not fix.get("utc_ns"):
+                continue
+            age_s = fix.get("age_s")
+            try:
+                age = float(age_s) if age_s is not None else None
+            except (TypeError, ValueError):
+                age = None
+            if age is not None and age > MAX_FIX_AGE_S:
+                continue
 
+            anchor_ns = int(fix["utc_ns"])
+            # El GNSS entrega UTC a 1 Hz y el lazo publica a 10 Hz. Se conserva
+            # el ancla UTC del receptor y se avanza con el reloj monotónico
+            # local: no se usa la hora de recepción de la NX/AGX y cada
+            # muestra conserva un instante distinto para la fusión.
+            elapsed_ns = int(max(0.0, age or 0.0) * 1_000_000_000)
+            utc_ns = anchor_ns + elapsed_ns
+            if self._last_utc_ns is not None and utc_ns <= self._last_utc_ns:
+                utc_ns = self._last_utc_ns + 1
+            self._last_utc_ns = utc_ns
+            utc_iso = datetime.fromtimestamp(
+                utc_ns / 1e9, tz=timezone.utc
+            ).isoformat()
+            return SampleTiming(
+                utc_ns=utc_ns,
+                utc_iso=utc_iso,
+                monotonic_ns=monotonic_ns,
+                source_timestamp=fix.get("source_timestamp"),
+                timestamp_source=source,
+                source_utc_ns=utc_ns,
+                utc_anchor_ns=anchor_ns,
+                monotonic_elapsed_ns=elapsed_ns,
+            )
+
+        clock = self.clock.status()
+        utc_ns = time.time_ns()
+        if self._last_utc_ns is not None and utc_ns <= self._last_utc_ns:
+            utc_ns = self._last_utc_ns + 1
+        self._last_utc_ns = utc_ns
         utc_iso = datetime.fromtimestamp(utc_ns / 1e9, tz=timezone.utc).isoformat()
+        try:
+            source = TimestampSource(clock.timestamp_source)
+        except ValueError:
+            source = TimestampSource.SYSTEM
 
         return SampleTiming(
             utc_ns=utc_ns,
             utc_iso=utc_iso,
             monotonic_ns=monotonic_ns,
-            source_timestamp=source_timestamp,
+            source_timestamp=utc_iso,
             timestamp_source=source,
+            source_utc_ns=utc_ns,
+            clock_sync=clock.to_dict(),
         )
 
     def _icm_payload(self) -> Dict[str, Any]:
@@ -311,17 +361,31 @@ class SensorGateway:
         self._subscribers.discard(socket)
 
     async def attach(self, socket: WebSocket) -> int:
-        """Reenvía pendientes y suscribe, todo bajo el mismo cerrojo.
+        """Drena todo el backlog en lotes y después suscribe el flujo vivo.
 
-        Así el cliente recibe primero **todo** el replay y luego el flujo
-        vivo, sin intercalados ni duplicados. Las muestras que se guardan
-        mientras este cerrojo está tomado esperan a que termine el replay.
+        El replay se repite en lotes de ``REPLAY_LIMIT`` (500 por defecto)
+        hasta que no quedan pendientes. Así una sola conexión vacía un backlog
+        mayor que un lote sin exigir reconexiones manuales. El cerrojo se
+        mantiene durante el drenaje para que el replay preceda siempre al
+        flujo vivo y no haya duplicados; las muestras nuevas esperan en el
+        lazo de muestreo y se emiten como ``live`` al terminar.
         """
 
+        total = 0
+        batches = 0
         async with self._delivery_lock:
-            replayed = await self.replay_pending(socket)
+            while True:
+                replayed = await self.replay_pending(socket)
+                batches += 1
+                total += replayed
+                if replayed <= 0:
+                    break
+                if replayed < self.config.replay_limit:
+                    break
             self._subscribers.add(socket)
-        return replayed
+        self.replay_samples += total
+        self.replay_batches += batches
+        return total
 
     async def replay_pending(self, socket: WebSocket) -> int:
         """Reenvía las pendientes en orden de inserción y las marca entregadas.
@@ -365,6 +429,9 @@ class SensorGateway:
             "store_errors": self.store_errors,
             "broadcast_errors": self.broadcast_errors,
             "subscribers": len(self._subscribers),
+            "replay_samples": self.replay_samples,
+            "replay_batches": self.replay_batches,
+            "clock": self.clock.status().to_dict(),
             "sensors": {
                 "zed_f9r": self.zed.status(),
                 "neo_m8p": self.neo_m8p.status(),

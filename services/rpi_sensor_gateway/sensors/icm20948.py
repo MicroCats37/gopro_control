@@ -110,6 +110,10 @@ ODR_RATES: Dict[int, int] = {
 ACCEL_LSB_PER_G = 16384.0   # ACCEL_CONFIG = ±2 g
 GYRO_LSB_PER_DPS = 131.0    # GYRO_CONFIG = ±250 °/s
 
+#: Errores consecutivos antes de forzar una reapertura/reconfiguración del bus.
+#: Con EIO intermitente esto recupera el sensor sin entrar en un bucle agresivo.
+MAX_CONSECUTIVE_READ_ERRORS = 5
+
 
 def odr_code_for_rate(rate_hz: float) -> int:
     """Código ODR (bits [7:5]) más lento que aún cubre ``rate_hz``."""
@@ -175,6 +179,13 @@ class Icm20948Sensor(SensorBase):
         self._active_address: Optional[int] = None
         self._who_am_i: Optional[int] = None
         self._sample_count = 0
+        self._reads = 0
+        self._successful_reads = 0
+        self._read_errors = 0
+        self._consecutive_errors = 0
+        self._recovery_count = 0
+        self._last_error: Optional[str] = None
+        self._last_error_at: Optional[float] = None
         self._rate = 0.0
         self._rate_window: List[float] = []
         self._scan_log: List[str] = []
@@ -357,6 +368,8 @@ class Icm20948Sensor(SensorBase):
         next_deadline = time.monotonic()
 
         while not self._stop.is_set():
+            with self._lock:
+                self._reads += 1
             try:
                 if self._who_am_i == WHO_AM_I_ICM20948:
                     block = bus.read_i2c_block_data(
@@ -367,7 +380,22 @@ class Icm20948Sensor(SensorBase):
                         address, MPU_REG_ACCEL_XOUT_H, REG_READ_LEN
                     )
             except Exception as exc:
-                self._set_error(exc)
+                message = "%s: %s" % (type(exc).__name__, exc)
+                with self._lock:
+                    self._read_errors += 1
+                    self._consecutive_errors += 1
+                    self._last_error = message
+                    self._last_error_at = time.time()
+                    self._error = message
+                    consecutive = self._consecutive_errors
+                if consecutive >= MAX_CONSECUTIVE_READ_ERRORS:
+                    with self._lock:
+                        self._recovery_count += 1
+                        self._consecutive_errors = 0
+                    # Salir del bucle reabre el bus y reconfigura el sensor.
+                    # No se reintenta en caliente para no martillear el I2C.
+                    time.sleep(1.0)
+                    return
                 time.sleep(0.5)
                 continue
 
@@ -432,6 +460,9 @@ class Icm20948Sensor(SensorBase):
             with self._lock:
                 self._latest = payload
                 self._sample_count += 1
+                self._successful_reads += 1
+                self._consecutive_errors = 0
+                self._error = None
                 self._rate_window.append(now)
                 cutoff = now - 10.0
                 while self._rate_window and self._rate_window[0] < cutoff:
@@ -467,6 +498,12 @@ class Icm20948Sensor(SensorBase):
         with self._lock:
             latest = self._latest
             count = self._sample_count
+            reads = self._reads
+            successful_reads = self._successful_reads
+            read_errors = self._read_errors
+            recovery_count = self._recovery_count
+            last_error = self._last_error
+            last_error_at = self._last_error_at
             rate = self._rate
             bus_no = self._active_bus
             address = self._active_address
@@ -500,7 +537,15 @@ class Icm20948Sensor(SensorBase):
             "address": ("0x%02X" % address) if address is not None else None,
             "who_am_i": ("0x%02X" % who) if who is not None else None,
             "sample_count": count,
+            "reads": reads,
+            "successful_reads": successful_reads,
+            "read_errors": read_errors,
+            "error_rate": round(read_errors / reads, 6) if reads else 0.0,
+            "recovery_count": recovery_count,
+            "last_error": last_error,
+            "last_error_at": last_error_at,
             "sample_rate_hz": round(rate, 3),
+            "actual_sample_rate": round(rate, 3),
             "read_rate_hz": self.read_rate_hz,
             "odr_code": odr_code,
             "odr_hz": odr_hz,

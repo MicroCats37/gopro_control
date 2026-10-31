@@ -78,11 +78,24 @@ class PositionMethod(str, Enum):
 
 
 class TimestampSource(str, Enum):
-    """De dónde sale el instante UTC de la muestra."""
+    """De dónde sale el instante UTC de la muestra.
 
-    #: UTC del propio GNSS (preferido: es la clave de fusión en la AGX).
+    La jerarquía aplicada por el gateway es:
+
+    * ``zed_gnss`` / ``neo_gnss``: UTC válido del propio receptor.
+    * ``agx_synced_system``: reloj del sistema sincronizado por chrony contra
+      la NX/AGX.
+    * ``system_holdover``: chrony confirma que no hay referencia; el reloj
+      sigue libre.
+    * ``system``: valor legado cuando no hay evidencia fiable de sincronía.
+    """
+
+    ZED_GNSS = "zed_gnss"
+    NEO_GNSS = "neo_gnss"
+    AGX_SYNCED_SYSTEM = "agx_synced_system"
+    SYSTEM_HOLDOVER = "system_holdover"
+    #: Valores legados aceptados por consumidores ya desplegados.
     GNSS = "gnss"
-    #: Reloj del sistema, porque ningún GNSS entregó un UTC válido.
     SYSTEM = "system"
 
 
@@ -142,10 +155,16 @@ class SampleTiming:
     ``monotonic_ns``
         Reloj monotónico del emisor (ns). Detecta Lost Events del reloj de
         pared, que el UTC no revela porque NTP puede moverlo.
+    ``source_utc_ns``
+        Instante UTC de origen de la muestra. Coincide con ``utc_ns`` y nunca
+        se sustituye por la hora de recepción en la NX o la AGX.
     ``source_timestamp``
         Marca temporal original tal cual la publica el sensor.
     ``timestamp_source``
-        De dónde salió ``utc_ns``: ``gnss`` o ``system``.
+        De dónde salió ``utc_ns``: ``zed_gnss``, ``neo_gnss``,
+        ``agx_synced_system``, ``system_holdover`` o el legado ``system``.
+    ``clock_sync``
+        Evidencia de sincronía del reloj cuando el UTC no viene de un GNSS.
     """
 
     utc_ns: int
@@ -153,15 +172,27 @@ class SampleTiming:
     monotonic_ns: int
     source_timestamp: Optional[Any]
     timestamp_source: TimestampSource
+    source_utc_ns: Optional[int] = None
+    utc_anchor_ns: Optional[int] = None
+    monotonic_elapsed_ns: Optional[int] = None
+    clock_sync: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        result = {
             "utc_ns": self.utc_ns,
             "utc_iso": self.utc_iso,
             "monotonic_ns": self.monotonic_ns,
+            "source_utc_ns": self.source_utc_ns if self.source_utc_ns is not None else self.utc_ns,
             "source_timestamp": self.source_timestamp,
             "timestamp_source": self.timestamp_source.value,
         }
+        if self.utc_anchor_ns is not None:
+            result["utc_anchor_ns"] = self.utc_anchor_ns
+        if self.monotonic_elapsed_ns is not None:
+            result["monotonic_elapsed_ns"] = self.monotonic_elapsed_ns
+        if self.clock_sync is not None:
+            result["clock_sync"] = self.clock_sync
+        return result
 
 
 #: Claves que todo payload de telemetría debe llevar en la raíz.
@@ -206,7 +237,11 @@ def normalize_sample(
     """
 
     result: Dict[str, Any] = dict(payload) if isinstance(payload, dict) else {}
-    result.setdefault("timestamp", {})
+    timestamp = result.get("timestamp")
+    timestamp = dict(timestamp) if isinstance(timestamp, dict) else {}
+    result["timestamp"] = timestamp
+    if timestamp.get("source_utc_ns") is None and timestamp.get("utc_ns") is not None:
+        timestamp["source_utc_ns"] = timestamp.get("utc_ns")
     result.setdefault("position", {})
     for key in ("zed_f9r", "neo_m8p", "icm20948"):
         result.setdefault(key, empty_sensor_payload())

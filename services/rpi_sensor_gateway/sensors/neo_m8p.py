@@ -29,6 +29,7 @@ Si no hay ningún puerto con tráfico válido, el sensor queda en estado
 
 from __future__ import annotations
 
+import calendar
 import os
 import threading
 import time
@@ -208,6 +209,7 @@ class NeoM8PSensor(SensorBase):
 
         self._lock = threading.Lock()
         self._fix: Optional[Dict[str, Any]] = None
+        self._mon_ver: Optional[Dict[str, Any]] = None
         self._protocol: Optional[str] = None
         self._active_port: Optional[str] = None
         self._active_baud: Optional[int] = None
@@ -358,11 +360,16 @@ class NeoM8PSensor(SensorBase):
                 self._process_rmc(message)
 
     def _read_ubx(self, stream) -> None:
-        """Lee UBX NAV-PVT con ``pyubx2``."""
+        """Lee UBX NAV-PVT y MON-VER con ``pyubx2``."""
 
-        from pyubx2 import UBXReader, UBX_PROTOCOL, NMEA_PROTOCOL
+        from pyubx2 import POLL, UBXMessage, UBXReader, UBX_PROTOCOL, NMEA_PROTOCOL
 
         reader = UBXReader(stream, protfilter=UBX_PROTOCOL | NMEA_PROTOCOL)
+        try:
+            stream.write(UBXMessage("MON", "MON-VER", POLL).serialize())
+            stream.flush()
+        except Exception:
+            pass
         while not self._stop.is_set():
             try:
                 _, parsed = reader.read()
@@ -372,8 +379,12 @@ class NeoM8PSensor(SensorBase):
                 continue
             if parsed is None:
                 continue
-            if getattr(parsed, "identity", None) == "NAV-PVT":
+            identity = getattr(parsed, "identity", None)
+            if identity == "NAV-PVT":
                 self._process_nav_pvt(parsed)
+            elif identity == "MON-VER":
+                with self._lock:
+                    self._mon_ver = _parse_mon_ver(parsed)
 
     # ------------------------------------------------------------------
     # Procesado
@@ -413,6 +424,33 @@ class NeoM8PSensor(SensorBase):
         course = _safe_float(getattr(message, "true_course", None))
         if course is not None:
             fix["heading_deg"] = course
+
+        datestamp = getattr(message, "datestamp", None)
+        timestamp = getattr(message, "timestamp", None)
+        if (
+            str(getattr(message, "status", "V")).upper() == "A"
+            and datestamp is not None
+            and timestamp is not None
+        ):
+            try:
+                utc_ns = calendar.timegm(
+                    (
+                        datestamp.year,
+                        datestamp.month,
+                        datestamp.day,
+                        timestamp.hour,
+                        timestamp.minute,
+                        timestamp.second,
+                        0,
+                        0,
+                        0,
+                    )
+                ) * 1_000_000_000 + int(getattr(timestamp, "microsecond", 0) or 0) * 1000
+                fix["utc_ns"] = utc_ns
+                fix["utc_valid"] = True
+            except (AttributeError, TypeError, ValueError):
+                pass
+
         fix["source_timestamp"] = str(getattr(message, "timestamp", ""))
         fix["received_at"] = time.monotonic()
         self._store_fix(fix)
@@ -420,6 +458,27 @@ class NeoM8PSensor(SensorBase):
     def _process_nav_pvt(self, message) -> None:
         fix_type = int(getattr(message, "fixType", 0) or 0)
         valid = bool(getattr(message, "gnssFixOk", 0)) and fix_type in VALID_FIX_TYPES
+
+        utc_ns = None
+        if bool(getattr(message, "validDate", 0)) and bool(getattr(message, "validTime", 0)):
+            try:
+                seconds = calendar.timegm(
+                    (
+                        int(message.year),
+                        int(message.month),
+                        int(message.day),
+                        int(message.hour),
+                        int(message.min),
+                        int(message.second),
+                        0,
+                        0,
+                        0,
+                    )
+                )
+                utc_ns = seconds * 1_000_000_000 + int(getattr(message, "nano", 0) or 0)
+            except (AttributeError, TypeError, ValueError):
+                utc_ns = None
+
         fix = {
             "available": True,
             "valid": valid,
@@ -434,8 +493,8 @@ class NeoM8PSensor(SensorBase):
             "h_acc_m": _scale(getattr(message, "hAcc", None), 1000.0),
             "v_acc_m": _scale(getattr(message, "vAcc", None), 1000.0),
             "hdop": getattr(message, "pDOP", None),
-            "utc_ns": None,
-            "utc_valid": False,
+            "utc_ns": utc_ns,
+            "utc_valid": utc_ns is not None,
             "source_timestamp": getattr(message, "iTOW", None),
             "received_at": time.monotonic(),
         }
@@ -475,13 +534,13 @@ class NeoM8PSensor(SensorBase):
         return fix
 
     def timestamp(self) -> Optional[Tuple[int, Any]]:
-        """El NEO-M8P no aporta UTC de forma utilizable: devuelve ``None``.
+        """UTC del receptor de respaldo, si NAV-PVT/RMC lo traen válido."""
 
-        La AGX prioriza el UTC del ZED-F9R, y el del respaldo se usaría solo si
-        el primario no lo tuviera.
-        """
-
-        return None
+        with self._lock:
+            fix = self._fix
+        if fix is None or not fix.get("utc_valid") or fix.get("utc_ns") is None:
+            return None
+        return int(fix["utc_ns"]), fix.get("source_timestamp")
 
     def status(self) -> Dict[str, Any]:
         with self._lock:
@@ -491,10 +550,16 @@ class NeoM8PSensor(SensorBase):
             active_baud = self._active_baud
             count = self._message_count
             rate = self._rate
+            mon_ver = dict(self._mon_ver) if self._mon_ver else None
+        model = (mon_ver or {}).get("model")
+        fix = self.fix()
         return {
             "name": self.name,
-            "model": "NEO-M8P",
-            "available": self.fix() is not None,
+            "role": "neo_m8p_backup",
+            "model": model or "unidentified",
+            "detected": mon_ver is not None,
+            "mon_ver": mon_ver,
+            "available": fix is not None,
             "running": self.running,
             "error": self._error,
             "configured_port": self.port,
@@ -504,8 +569,46 @@ class NeoM8PSensor(SensorBase):
             "message_count": count,
             "rate_hz": round(rate, 3),
             "attempts": attempts,
-            "fix": self.fix(),
+            "fix": fix,
         }
+
+
+def _as_text(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("ascii", errors="ignore").strip("\x00 ")
+    return str(value).strip("\x00 ")
+
+
+def _parse_mon_ver(message: Any) -> Dict[str, Any]:
+    """Normaliza UBX-MON-VER para identificar el receptor real."""
+
+    extensions = []
+    for index in range(1, 32):
+        text = _as_text(getattr(message, "extension_%02d" % index, None))
+        if text:
+            extensions.append(text)
+
+    model = None
+    firmware = None
+    protocol_version = None
+    for extension in extensions:
+        if extension.startswith("MOD="):
+            model = extension.split("=", 1)[1].strip() or None
+        elif extension.startswith("FWVER="):
+            firmware = extension.split("=", 1)[1].strip() or None
+        elif extension.startswith("PROTVER="):
+            protocol_version = extension.split("=", 1)[1].strip() or None
+
+    return {
+        "sw_version": _as_text(getattr(message, "swVersion", None)),
+        "hw_version": _as_text(getattr(message, "hwVersion", None)),
+        "extensions": extensions,
+        "model": model,
+        "firmware": firmware,
+        "protocol_version": protocol_version,
+    }
 
 
 def _port_exists(path: str) -> bool:

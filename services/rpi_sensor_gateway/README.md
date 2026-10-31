@@ -31,9 +31,17 @@ Raspberry /ws/telemetry  ->  NX /ws/sensors  ->  AGX /ws/sensors
   "timestamp": {
     "utc_ns": 1793452254999790326,
     "utc_iso": "2026-10-31T13:10:54.999790+00:00",
+    "source_utc_ns": 1793452254999790326,
     "monotonic_ns": 60342658786333,
     "source_timestamp": 565873000,
-    "timestamp_source": "gnss"
+    "timestamp_source": "zed_gnss",
+    "clock_sync": {
+      "status": "synced",
+      "synchronized": true,
+      "reference": "10.43.0.1",
+      "stratum": 5,
+      "evidence": "chronyc_tracking_normal"
+    }
   },
   "position": {
     "lat": -12.0794743, "lon": -77.0724024, "alt_m": 90.47,
@@ -50,7 +58,10 @@ Raspberry /ws/telemetry  ->  NX /ws/sensors  ->  AGX /ws/sensors
 * `sample_id`: determinista `rpi-<utc_ns>-<sequence>`; no usa UUID aleatorio.
 * `position.source`: `zed_f9r` -> `neo_m8p_backup` -> `unavailable`.
 * `position.method`: `direct` o `unavailable`. **Nunca** `inertial_estimate`.
-* `timestamp.timestamp_source`: `gnss` (UTC del ZED-F9R) o `system`.
+* `timestamp.source_utc_ns`: instante de origen; **nunca** se sustituye por la
+  hora de recepción en la NX o la AGX.
+* `timestamp.timestamp_source`: `zed_gnss`, `neo_gnss`,
+  `agx_synced_system`, `system_holdover` o el legado `system`.
 * Los bloques ausentes se normalizan a `{}` / `{"available": false}`; nunca
   desaparecen del contrato.
 * Los mensajes de `/ws/telemetry` añaden `delivery_mode`: `replay` para el
@@ -58,11 +69,36 @@ Raspberry /ws/telemetry  ->  NX /ws/sensors  ->  AGX /ws/sensors
 
 ## Timestamps
 
-La AGX fusiona **por UTC**, nunca por índice de muestra. Por eso el UTC del
-propio GNSS manda: si el ZED-F9R entrega un fix con fecha y hora válidas, ese
-es el `utc_ns` de la muestra. Si no, se usa el reloj del sistema y
-`timestamp_source` pasa a ser `system`, para que la AGX sepa que esa muestra
-no se puede alinear con el vídeo con la misma confianza.
+La AGX fusiona **por UTC**, nunca por índice de muestra. La jerarquía es:
+
+1. UTC válido del ZED-F9R -> `zed_gnss`.
+2. UTC válido del NEO-M8P -> `neo_gnss`.
+3. Sin UTC GNSS, reloj sincronizado por chrony contra la NX/AGX ->
+   `agx_synced_system`, con la evidencia en `timestamp.clock_sync`.
+4. Sin referencia, pero con evidencia de chrony de que no está sincronizado ->
+   `system_holdover`.
+5. Si no se puede leer ninguna evidencia fiable -> se conserva el valor legado
+   `system` para no romper consumidores antiguos.
+
+`monotonic_ns` detecta saltos del reloj de pared y `source_timestamp` conserva
+la marca original del receptor. Como el ZED-F9R publica NAV-PVT a ~1 Hz y el
+lazo muestrea a 10 Hz, cada muestra parte del ancla UTC del GNSS
+(`utc_anchor_ns`) y avanza con el tiempo monotónico transcurrido
+(`monotonic_elapsed_ns`). Así `source_utc_ns` sigue siendo GNSS y cada muestra
+tiene un instante distinto para la deduplicación/fusión de la AGX; nunca se
+usa la hora de recepción de la NX o la AGX.
+
+## Identificación GNSS (MON-VER)
+
+El rol del puerto **no** se deduce del nombre del dispositivo. Ambos lectores
+piden `UBX-MON-VER` y publican en `/gnss/status`:
+
+* `detected`: el receptor respondió a MON-VER.
+* `model`: el valor real de la extensión `MOD=` (por ejemplo `ZED-F9R`).
+* `mon_ver`: firmware, hardware, protocolo y extensiones.
+
+Así, si un puerto etiquetado como respaldo contiene un ZED-F9R, el estado lo
+dice con claridad en lugar de inventar un NEO-M8P.
 
 ## Almacén y store-and-forward
 
@@ -72,8 +108,10 @@ no se puede alinear con el vídeo con la misma confianza.
   delivered, created_at)` con índices sobre `utc_ns` y `delivered`.
 * Cada muestra se guarda **siempre**. `delivered = 0` mientras nadie la ha
   recibido; cuando un cliente WebSocket se conecta, el servidor le reenvía las
-  pendientes (`delivery_mode=replay`) y después sigue con el flujo vivo
-  (`delivery_mode=live`).
+  pendientes en lotes de `REPLAY_LIMIT` (`delivery_mode=replay`) hasta drenar
+  el backlog completo y después sigue con el flujo vivo (`delivery_mode=live`).
+  Una sola conexión vacía un backlog mayor que un lote sin reconexiones
+  manuales.
 * **No se borra nada al entregar**: el borrado solo ocurre por retención
   (`RETENTION_SECONDS`, `0` desactiva el borrado).
 * `GET /telemetry/history` consulta por rango UTC y fuente con `LIMIT` en SQL
@@ -85,16 +123,18 @@ no se puede alinear con el vídeo con la misma confianza.
 La Raspberry tiene dos UART y **el UART es exclusivo**: dos procesos no
 pueden abrir el mismo puerto a la vez.
 
-| Receptor | UART | Nodo estable | Alias con `dtoverlay=uart1` |
+| Receptor | UART | Nodo estable | Notas |
 | --- | --- | --- | --- |
-| ZED-F9R | mini UART (GPIO 14/15) | `/dev/ttyS0` | `/dev/serial1` |
-| NEO-M8P | PL011 (GPIO 10/11) | `/dev/ttyAMA0` | `/dev/serial0` |
+| ZED-F9R | PL011 (GPIO 14/15) | `/dev/ttyAMA0` | Configuración actual de la Pi, validada con `MON-VER` |
+| NEO-M8P | mini UART (GPIO 32/33) | `/dev/ttyS0` | Respaldo opcional; si no hay tráfico válido queda `unavailable` |
 
 El overlay `uart1` **invierte** los alias `serial0` y `serial1` para no
 romper instalaciones antiguas: con él, `/dev/serial0` pasa a ser el PL011 y
 `/dev/serial1` el mini UART. Por eso el servicio usa los **nodos de
-dispositivo** (`/dev/ttyS0`, `/dev/ttyAMA0`) y no los alias: el nodo es el
-mismo en cualquier modelo y con cualquier overlay.
+dispositivo** (`/dev/ttyAMA0`, `/dev/ttyS0`) y no los alias: el nodo es el
+mismo en cualquier modelo y con cualquier overlay. El puerto del ZED se
+configura con `ZED_F9R_PORT`; la unidad systemd del repositorio usa
+`/dev/ttyAMA0`.
 
 El GNSS de respaldo además **excluye por dispositivo real** (no por cadena)
 el puerto que ya usa el ZED-F9R, así que un alias del mismo UART nunca se
@@ -130,6 +170,13 @@ reciente del eje Z:
 
 * `accel_z_mean`, `accel_z_rms`, `accel_z_peak`, `accel_z_peak_to_peak`.
 
+Las estadísticas declaran `accel_z_unit: "g"` y `raw_available: true` porque
+el payload conserva `accel_raw`. `/imu/status` añade la salud de adquisición:
+`reads`, `successful_reads`, `read_errors`, `error_rate`, `recovery_count` y
+`actual_sample_rate`. Un `EIO` puntual se contabiliza y, tras cinco errores
+consecutivos, el lector reabre y reconfigura el bus una vez (sin bucles
+agresivos). El servicio nunca se detiene por un error I2C.
+
 **No** se hace ningún análisis espectral (ni FFT, ni PSD): el análisis de
 frecuencia es trabajo de la AGX.
 
@@ -157,7 +204,7 @@ servicio elige siempre el ODR más lento que cubre `ICM20948_READ_RATE_HZ`
 | --- | --- | --- |
 | `RPI_GATEWAY_HOST` | `0.0.0.0` | dirección de escucha |
 | `RPI_GATEWAY_PORT` | `9000` | puerto de escucha |
-| `ZED_F9R_PORT` | `/dev/ttyS0` | UART del ZED-F9R (mini UART) |
+| `ZED_F9R_PORT` | `/dev/ttyAMA0` | UART del ZED-F9R (PL011 en esta Pi) |
 | `ZED_F9R_BAUD` | `38400` | baud del ZED-F9R |
 | `NEO_M8P_PORT` | (auto) | UART del GNSS de respaldo; si se deja vacío se descubre |
 | `NEO_M8P_BAUD` | `9600` | baud del GNSS de respaldo |
@@ -167,8 +214,9 @@ servicio elige siempre el ODR más lento que cubre `ICM20948_READ_RATE_HZ`
 | `ICM20948_WINDOW_S` | `2.0` | ventana de estadísticas de vibración |
 | `SQLITE_PATH` | `<base>/data/telemetry.db` | fichero SQLite |
 | `SAMPLE_RATE_HZ` | `10` | cadencia de publicación |
-| `RETENTION_SECONDS` | `3600` | retención de la tabla (`0` = sin borrado) |
-| `REPLAY_LIMIT` | `500` | máximo de muestras reenviadas al conectar |
+| `RPI_TELEMETRY_RETENTION_SECONDS` | `43200` | retención de la tabla (`0` = sin borrado); tiene prioridad sobre `RETENTION_SECONDS` |
+| `RETENTION_SECONDS` | `43200` | nombre legado de la retención |
+| `REPLAY_LIMIT` | `500` | tamaño de cada lote de replay |
 
 El GNSS de respaldo se busca entre `/dev/ttyAMA0`, `/dev/serial0`,
 `/dev/ttyUSB0`, `/dev/ttyUSB1` y `/dev/ttyACM0`, excluyendo el UART del

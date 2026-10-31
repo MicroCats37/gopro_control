@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -247,6 +248,21 @@ class SqliteStore:
         las filas a memoria.
         """
 
+        database_dir = os.path.dirname(os.path.abspath(self.path)) or "."
+        try:
+            usage = shutil.disk_usage(database_dir)
+            disk = {
+                "filesystem_total_bytes": int(usage.total),
+                "filesystem_used_bytes": int(usage.used),
+                "filesystem_free_bytes": int(usage.free),
+            }
+        except OSError:
+            disk = {
+                "filesystem_total_bytes": None,
+                "filesystem_used_bytes": None,
+                "filesystem_free_bytes": None,
+            }
+
         with self._lock:
             if self._conn is None:
                 return {
@@ -259,6 +275,12 @@ class SqliteStore:
                     "oldest_utc_ns": None,
                     "newest_utc_ns": None,
                     "db_size_bytes": self._file_size(self.path),
+                    "wal_size_bytes": 0,
+                    "writes": self._writes,
+                    "write_errors": self._write_errors,
+                    "retention_seconds": self.retention_seconds,
+                    "indexes": [],
+                    **disk,
                 }
 
             journal = self._conn.execute("PRAGMA journal_mode").fetchone()
@@ -268,6 +290,10 @@ class SqliteStore:
                 "COALESCE(SUM(CASE WHEN delivered = 1 THEN 1 ELSE 0 END), 0) "
                 "FROM sensor_samples"
             ).fetchone()
+            indexes = [
+                str(index_row[1])
+                for index_row in self._conn.execute("PRAGMA index_list(sensor_samples)")
+            ]
 
         total = int(row[0]) if row else 0
         delivered = int(row[3]) if row else 0
@@ -282,6 +308,11 @@ class SqliteStore:
             "newest_utc_ns": int(row[2]) if row and row[2] is not None else None,
             "db_size_bytes": self._file_size(self.path),
             "wal_size_bytes": self._file_size(self.path + "-wal"),
+            "writes": self._writes,
+            "write_errors": self._write_errors,
+            "retention_seconds": self.retention_seconds,
+            "indexes": indexes,
+            **disk,
         }
 
     def count(self, delivered: Optional[bool] = None) -> int:
