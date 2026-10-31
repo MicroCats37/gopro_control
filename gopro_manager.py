@@ -1,4 +1,6 @@
 import asyncio
+import os
+import shutil
 import time
 import httpx
 from datetime import datetime, timezone
@@ -1731,6 +1733,22 @@ class GoProManager:
                 }
 
             # ====================================================
+            # 1.b PREFLIGHT DE FFMPEG
+            # ====================================================
+            #
+            # FFmpeg es una dependencia de la NX. Si no está instalado,
+            # fallamos antes de tocar la GoPro y antes de dejar la cámara
+            # en un estado inconsistente (preview encendido sin publicador).
+
+            ffmpeg_bin = os.getenv("NX_FFMPEG_BINARY", "ffmpeg")
+
+            if shutil.which(ffmpeg_bin) is None:
+                raise RuntimeError(
+                    f"FFmpeg no está instalado en la NX (binario '{ffmpeg_bin}' no encontrado). "
+                    "Instálalo con 'sudo apt install ffmpeg' o define NX_FFMPEG_BINARY."
+                )
+
+            # ====================================================
             # 2. NORMALIZAR ESTADO DE LA GOPRO
             # ====================================================
             #
@@ -1753,7 +1771,7 @@ class GoProManager:
             # ====================================================
 
             ffmpeg_command = [
-                "ffmpeg",
+                ffmpeg_bin,
 
                 # Evita información innecesaria de versión.
                 "-hide_banner",
@@ -2007,8 +2025,8 @@ class GoProManager:
                 "mediamtx": {
                     "path": self.mediamtx_path,
                     "rtsp_publish": self.stream_rtsp_url,
-                    "webrtc_path": "/gopro/",
-                    "whep_path": "/gopro/whep",
+                    "webrtc_path": f"/{self.mediamtx_path}/",
+                    "whep_path": f"/{self.mediamtx_path}/whep",
                 },
             }
     # =====================================================
@@ -2098,8 +2116,8 @@ class GoProManager:
                 "ffmpeg_running": ffmpeg_running,
                 "udp_port": self.stream_udp_port,
                 "rtsp_publish": self.stream_rtsp_url,
-                "webrtc_path": "/gopro/",
-                "whep_path": "/gopro/whep",
+                "webrtc_path": f"/{self.mediamtx_path}/",
+                "whep_path": f"/{self.mediamtx_path}/whep",
             }
             
     async def _force_preview_off_unlocked(self):

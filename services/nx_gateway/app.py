@@ -105,7 +105,10 @@ async def camera_record_stop(camera_id: str):
 
 @app.post("/api/v1/cameras/{camera_id}/stream/start")
 async def camera_stream_start(camera_id: str):
-    return await _camera(camera_id).start_stream()
+    try:
+        return await _camera(camera_id).start_stream()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.post("/api/v1/cameras/{camera_id}/stream/stop")

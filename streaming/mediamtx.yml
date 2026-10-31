@@ -33,7 +33,12 @@ authInternalUsers:
 # WebRTC para consumo desde navegador/frontend servido por la AGX.
 webrtc: true
 webrtcAddress: :8889
+
 webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: :8189
+
+webrtcAdditionalHosts:
+  - 192.168.18.17
 
 # La NX publica por RTSP hacia estos paths. Cada cámara conserva un path
 # independiente para que AGX pueda seleccionar frontend/IA por camera_id.

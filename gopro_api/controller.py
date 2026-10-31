@@ -69,6 +69,8 @@ class CameraController(GoProManager):
                 "mediamtx_path": self.mediamtx_path,
                 "rtsp_publish": self.stream_rtsp_url,
                 "mediamtx_api": self.mediamtx_api_url,
+                "webrtc_path": f"/{self.mediamtx_path}/",
+                "whep_path": f"/{self.mediamtx_path}/whep",
             },
             "notes": self.notes,
         }
@@ -193,6 +195,8 @@ class CameraController(GoProManager):
                     "path": self.mediamtx_path,
                     "rtsp_publish": self.stream_rtsp_url,
                     "mediamtx_api": self.mediamtx_api_url,
+                    "webrtc_path": f"/{self.mediamtx_path}/",
+                    "whep_path": f"/{self.mediamtx_path}/whep",
                 }
             )
         return result
@@ -220,4 +224,6 @@ class CameraController(GoProManager):
                 "mediamtx_path": self.mediamtx_path,
                 "rtsp_publish": self.stream_rtsp_url,
                 "mediamtx_api": self.mediamtx_api_url,
+                "webrtc_path": f"/{self.mediamtx_path}/",
+                "whep_path": f"/{self.mediamtx_path}/whep",
             }
