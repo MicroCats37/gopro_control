@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import os
-import re
 import shutil
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -15,8 +14,19 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.responses import FileResponse
 import httpx
 
+from services.agx_core.media_catalog import MediaCatalog
+from services.agx_core.media_storage import (
+    CAMERA_ID_PATTERN,
+    FILENAME_PATTERN,
+    catalog_path,
+    media_root,
+    probe_media,
+    relative_media_path,
+    resolve_media_path,
+)
 from services.agx_core.nx_client import NXGatewayClient
 from services.agx_core.telemetry_store import (
     MEASUREMENTS,
@@ -38,20 +48,25 @@ from services.telemetry.pipeline import process_video
 nx = NXGatewayClient()
 telemetry_store = InfluxStore()
 
-# Raíz de almacenamiento de media en la AGX.
-# "/data" es root-only en esta AGX, así que el valor real de despliegue
-# se define con la variable de entorno AGX_MEDIA_ROOT.
-DEFAULT_MEDIA_ROOT = "/data/gopro"
 
-CAMERA_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,255}$")
+def media_catalog() -> MediaCatalog:
+    """Catálogo SQLite de videos, configurable con AGX_MEDIA_CATALOG_DB."""
+    return MediaCatalog(catalog_path())
 
 
-def media_root() -> Path:
-    """Raíz de media configurable de la AGX."""
-    return Path(
-        os.getenv("AGX_MEDIA_ROOT", DEFAULT_MEDIA_ROOT)
-    ).expanduser()
+def _sanitize_nx(value: str) -> str:
+    """Evita filtrar la dirección privada de la NX al frontend."""
+    text = str(value)
+    for secret in (nx.http_base, nx.ws_base, "10.42.0.133"):
+        text = text.replace(secret, "<nx-gateway>")
+    return text
+
+
+def _public_error(exc: BaseException) -> dict:
+    return {
+        "error": type(exc).__name__,
+        "message": _sanitize_nx(str(exc)),
+    }
 
 
 @asynccontextmanager
@@ -84,32 +99,146 @@ app = FastAPI(
 app.state.telemetry_store = telemetry_store
 
 
-async def _proxy(method: str, path: str):
+async def _proxy(
+    method: str,
+    path: str,
+    *,
+    params: dict | None = None,
+    json_body: dict | None = None,
+    timeout: float = 15.0,
+):
     try:
-        return await nx.request(method, path)
+        return await nx.request(
+            method,
+            path,
+            params=params,
+            json_body=json_body,
+            timeout=timeout,
+        )
     except httpx.HTTPStatusError as exc:
+        try:
+            payload = exc.response.json()
+        except ValueError:
+            payload = None
+
+        if isinstance(payload, dict) and "detail" in payload:
+            detail = payload["detail"]
+        elif payload is not None:
+            detail = payload
+        else:
+            detail = _sanitize_nx(exc.response.text)
+
         raise HTTPException(
             status_code=exc.response.status_code,
-            detail=exc.response.text,
+            detail=detail,
         ) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=502,
+            detail=_sanitize_nx(str(exc)),
+        ) from exc
+
+
+async def _json_body(request: Request) -> dict:
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="cuerpo JSON inválido",
+        ) from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="el cuerpo debe ser un objeto JSON",
+        )
+    return payload
+
+
+async def _mediamtx_health() -> dict:
+    base = os.getenv(
+        "AGX_MEDIAMTX_API_URL",
+        "http://127.0.0.1:9997",
+    ).rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            response = await client.get(f"{base}/v3/paths/list")
+            response.raise_for_status()
+            payload = response.json()
+    except Exception as exc:
+        return {"ok": False, "url": base, **_public_error(exc)}
+
+    items = payload.get("items", []) if isinstance(payload, dict) else []
+    return {
+        "ok": True,
+        "url": base,
+        "path_count": len(items),
+        "online_paths": [
+            item.get("name") for item in items if item.get("online")
+        ],
+    }
+
+
+def _media_root_health() -> dict:
+    root = media_root()
+    try:
+        exists = root.is_dir()
+        writable = os.access(root, os.W_OK) if exists else False
+    except OSError as exc:
+        return {
+            "ok": False,
+            "path": str(root),
+            "exists": False,
+            "writable": False,
+            **_public_error(exc),
+        }
+    return {
+        "ok": bool(exists and writable),
+        "path": str(root),
+        "exists": exists,
+        "writable": writable,
+    }
 
 
 @app.get("/health")
 async def health():
-    try:
-        edge = await nx.health()
-        edge_ok = bool(edge.get("ok", False)) if isinstance(edge, dict) else True
-    except Exception as exc:
-        edge = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+    edge_result, influx_result, mediamtx_result = await asyncio.gather(
+        nx.health(),
+        telemetry_store.health(),
+        _mediamtx_health(),
+        return_exceptions=True,
+    )
+
+    if isinstance(edge_result, Exception):
+        edge = {"ok": False, **_public_error(edge_result)}
         edge_ok = False
+    else:
+        edge = edge_result
+        edge_ok = bool(edge.get("ok", False)) if isinstance(edge, dict) else True
+
+    if isinstance(influx_result, Exception):
+        influx = {"ok": False, **_public_error(influx_result)}
+    else:
+        influx = influx_result
+
+    if isinstance(mediamtx_result, Exception):
+        mediamtx = {"ok": False, **_public_error(mediamtx_result)}
+    else:
+        mediamtx = mediamtx_result
+
+    catalog = await asyncio.to_thread(media_catalog().health)
+    root = _media_root_health()
 
     return {
         "ok": True,
         "service": "agx-core",
+        "nx_gateway": edge,
         "edge_gateway_reachable": edge_ok,
         "edge_gateway": edge,
+        "media_catalog": catalog,
+        "media_root": root,
+        "influx": influx,
+        "mediamtx": mediamtx,
     }
 
 
@@ -117,9 +246,86 @@ async def health():
 # Cámaras: el frontend habla con AGX y AGX reenvía a NX.
 # ---------------------------------------------------------------------------
 
+async def _camera_enriched(descriptor: dict) -> dict:
+    """Combina el descriptor NX con estado, batería y streaming reales."""
+    camera_id = str(descriptor.get("camera_id") or "")
+    base = f"/api/v1/cameras/{camera_id}"
+
+    state_result, battery_result, stream_result = await asyncio.gather(
+        nx.request("GET", f"{base}/state", timeout=5.0),
+        nx.request("GET", f"{base}/battery", timeout=5.0),
+        nx.request("GET", f"{base}/stream/status", timeout=5.0),
+        return_exceptions=True,
+    )
+
+    errors: dict[str, dict] = {}
+
+    def _payload(result, key: str) -> dict | None:
+        if isinstance(result, Exception):
+            errors[key] = _public_error(result)
+            return None
+        return result if isinstance(result, dict) else None
+
+    state = _payload(state_result, "state")
+    battery = _payload(battery_result, "battery")
+    stream = _payload(stream_result, "stream_status")
+
+    connected = (
+        state.get("connected")
+        if state is not None
+        else descriptor.get("connected")
+    )
+    recording = (
+        state.get("recording")
+        if state is not None
+        else descriptor.get("recording")
+    )
+    streaming = (
+        stream.get("streaming")
+        if stream is not None
+        else descriptor.get("streaming")
+    )
+
+    stream_info = descriptor.get("stream") or {}
+    mediamtx_path = stream_info.get("mediamtx_path") or f"gopro_{camera_id}"
+
+    item = {
+        **descriptor,
+        "camera_id": camera_id,
+        "connected": connected,
+        "recording": recording,
+        "streaming": streaming,
+        "battery": battery,
+        "battery_percent": (
+            battery.get("battery_percent") if battery is not None else None
+        ),
+        "nx_online": True,
+        "webrtc_url": f"/webrtc/{mediamtx_path}",
+    }
+    if errors:
+        item["errors"] = errors
+    return item
+
+
 @app.get("/api/v1/cameras")
 async def list_cameras():
-    return await _proxy("GET", "/api/v1/cameras")
+    payload = await _proxy("GET", "/api/v1/cameras")
+
+    if isinstance(payload, dict):
+        descriptors = payload.get("cameras", [])
+    else:
+        descriptors = payload
+
+    if not isinstance(descriptors, list):
+        raise HTTPException(
+            status_code=502,
+            detail="respuesta inesperada del NX Edge Gateway",
+        )
+
+    descriptors = [item for item in descriptors if isinstance(item, dict)]
+    return await asyncio.gather(
+        *(_camera_enriched(item) for item in descriptors)
+    )
 
 
 @app.get("/api/v1/cameras/state")
@@ -193,6 +399,102 @@ async def camera_stream_status(camera_id: str):
 
 
 # ---------------------------------------------------------------------------
+# Configuración de video y media: mismo contrato que la NX, pero expuesto
+# por la AGX para que el frontend nunca hable con 10.42.0.133.
+# ---------------------------------------------------------------------------
+
+def _validate_camera_id(camera_id: str) -> None:
+    if not CAMERA_ID_PATTERN.fullmatch(camera_id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"camera_id inválido: {camera_id}",
+        )
+
+
+def _transfer_timeout() -> float:
+    try:
+        return float(os.getenv("AGX_NX_TRANSFER_TIMEOUT", "900"))
+    except ValueError:
+        return 900.0
+
+
+@app.get("/api/v1/cameras/{camera_id}/settings/video")
+async def camera_video_settings(camera_id: str):
+    _validate_camera_id(camera_id)
+    return await _proxy(
+        "GET",
+        f"/api/v1/cameras/{camera_id}/settings/video",
+    )
+
+
+@app.put("/api/v1/cameras/{camera_id}/settings/video")
+async def camera_video_settings_update(camera_id: str, request: Request):
+    _validate_camera_id(camera_id)
+    return await _proxy(
+        "PUT",
+        f"/api/v1/cameras/{camera_id}/settings/video",
+        json_body=await _json_body(request),
+    )
+
+
+@app.get("/api/v1/cameras/{camera_id}/media")
+async def camera_media_list(
+    camera_id: str,
+    media_type: str = Query(default="all", alias="type"),
+):
+    _validate_camera_id(camera_id)
+    return await _proxy(
+        "GET",
+        f"/api/v1/cameras/{camera_id}/media",
+        params={"type": media_type},
+    )
+
+
+@app.get("/api/v1/cameras/{camera_id}/media/latest")
+async def camera_media_latest(
+    camera_id: str,
+    media_type: str = Query(default="video", alias="type"),
+):
+    _validate_camera_id(camera_id)
+    return await _proxy(
+        "GET",
+        f"/api/v1/cameras/{camera_id}/media/latest",
+        params={"type": media_type},
+    )
+
+
+@app.get("/api/v1/cameras/{camera_id}/media/info")
+async def camera_media_info(camera_id: str, path: str = Query(...)):
+    _validate_camera_id(camera_id)
+    return await _proxy(
+        "GET",
+        f"/api/v1/cameras/{camera_id}/media/info",
+        params={"path": path},
+    )
+
+
+@app.post("/api/v1/cameras/{camera_id}/media/transfer")
+async def camera_media_transfer(camera_id: str, request: Request):
+    _validate_camera_id(camera_id)
+    return await _proxy(
+        "POST",
+        f"/api/v1/cameras/{camera_id}/media/transfer",
+        json_body=await _json_body(request),
+        timeout=_transfer_timeout(),
+    )
+
+
+@app.delete("/api/v1/cameras/{camera_id}/media")
+async def camera_media_delete(camera_id: str, path: str = Query(...)):
+    _validate_camera_id(camera_id)
+    return await _proxy(
+        "DELETE",
+        f"/api/v1/cameras/{camera_id}/media",
+        params={"path": path},
+    )
+
+
+# ---------------------------------------------------------------------------
 # Almacenamiento de media: la NX reenvía en streaming los archivos de la
 # GoPro. La AGX los recibe chunk a chunk y los deja en disco de forma
 # atómica, sin nunca cargar el MP4 completo en memoria.
@@ -219,8 +521,14 @@ async def receive_media(
             detail=f"filename inválido: {filename}",
         )
 
-    root = media_root()
-    destination_dir = root / camera_id
+    relative_path = relative_media_path(camera_id, filename)
+
+    try:
+        final_path = resolve_media_path(relative_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    destination_dir = final_path.parent
 
     try:
         destination_dir.mkdir(parents=True, exist_ok=True)
@@ -233,8 +541,7 @@ async def receive_media(
             ),
         ) from exc
 
-    final_path = destination_dir / filename
-    partial_path = destination_dir / f"{filename}.part"
+    partial_path = final_path.with_name(f"{final_path.name}.part")
 
     digest = hashlib.sha256()
     size_bytes = 0
@@ -260,14 +567,43 @@ async def receive_media(
             detail=f"Fallo al recibir el media: {type(exc).__name__}: {exc}",
         ) from exc
 
-    return {
+    sha256 = digest.hexdigest()
+    metadata = await asyncio.to_thread(probe_media, final_path)
+
+    video = None
+    duplicate_sha = False
+    catalog_error = None
+
+    try:
+        outcome = await asyncio.to_thread(
+            media_catalog().upsert_video,
+            camera_id=camera_id,
+            filename=filename,
+            relative_path=relative_path,
+            size_bytes=size_bytes,
+            sha256=sha256,
+            metadata=metadata,
+        )
+        video = outcome["video"]
+        duplicate_sha = bool(outcome["duplicate_sha"])
+    except Exception as exc:
+        catalog_error = f"{type(exc).__name__}: {exc}"
+
+    response = {
         "ok": True,
         "camera_id": camera_id,
         "filename": filename,
+        "relative_path": relative_path,
         "path": str(final_path),
         "size_bytes": size_bytes,
-        "sha256": digest.hexdigest(),
+        "sha256": sha256,
+        "metadata": metadata,
+        "video_id": video["video_id"] if video is not None else None,
+        "duplicate_sha": duplicate_sha,
     }
+    if catalog_error is not None:
+        response["catalog_error"] = catalog_error
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -290,7 +626,24 @@ def _media_file(camera_id: str, filename: str) -> Path:
             detail=f"filename inválido: {filename}",
         )
 
-    return media_root() / camera_id / filename
+    root = media_root()
+    flat_path = root / camera_id / filename
+    if flat_path.is_file():
+        return flat_path
+
+    # Compatibilidad con la disposición opcional camN/YYYY-MM-DD/filename.
+    try:
+        dated = sorted(
+            (
+                candidate
+                for candidate in (root / camera_id).glob(f"*/{filename}")
+                if candidate.is_file()
+            ),
+            reverse=True,
+        )
+    except OSError:
+        dated = []
+    return dated[0] if dated else flat_path
 
 
 def _video_metadata(video_path: Path) -> dict:
@@ -371,6 +724,23 @@ async def process_media_telemetry(camera_id: str, filename: str):
             status_code=422,
             detail=f"no se pudo procesar la telemetría: {type(exc).__name__}: {exc}",
         ) from exc
+
+    try:
+        relative_path = video_path.resolve().relative_to(
+            media_root().resolve()
+        ).as_posix()
+    except ValueError:
+        relative_path = None
+
+    if relative_path:
+        try:
+            await asyncio.to_thread(
+                media_catalog().mark_telemetry_processed,
+                relative_path,
+                True,
+            )
+        except Exception:
+            pass
 
     return outcome.summary()
 
@@ -488,6 +858,93 @@ async def media_frame_telemetry(
         "filename": filename,
         "frame": frame,
     }
+
+
+# ---------------------------------------------------------------------------
+# Catálogo de videos: metadatos en SQLite y playback con HTTP Range.
+# El frontend recibe playback_url relativo, nunca rutas absolutas.
+# ---------------------------------------------------------------------------
+
+def _video_payload(row: dict) -> dict:
+    payload = dict(row)
+    payload["telemetry_processed"] = bool(payload.get("telemetry_processed"))
+    payload["playback_url"] = f"/api/v1/videos/{payload['video_id']}/stream"
+    return payload
+
+
+@app.get("/api/v1/videos")
+async def list_videos(
+    camera_id: str | None = Query(default=None),
+    from_ns: int | None = Query(default=None, ge=0),
+    to_ns: int | None = Query(default=None, ge=0),
+    limit: int = Query(default=100, ge=1, le=1000),
+):
+    if camera_id is not None and not CAMERA_ID_PATTERN.fullmatch(camera_id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"camera_id inválido: {camera_id}",
+        )
+    if from_ns is not None and to_ns is not None and from_ns > to_ns:
+        raise HTTPException(
+            status_code=400,
+            detail="from_ns no puede ser mayor que to_ns",
+        )
+
+    rows = await asyncio.to_thread(
+        media_catalog().list_videos,
+        camera_id=camera_id,
+        from_ns=from_ns,
+        to_ns=to_ns,
+        limit=limit,
+    )
+
+    return {
+        "ok": True,
+        "count": len(rows),
+        "items": [_video_payload(row) for row in rows],
+    }
+
+
+@app.get("/api/v1/videos/{video_id}")
+async def get_video(video_id: str):
+    row = await asyncio.to_thread(media_catalog().get_video, video_id)
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"video_id desconocido: {video_id}",
+        )
+    return {"ok": True, "video": _video_payload(row)}
+
+
+@app.get("/api/v1/videos/{video_id}/stream")
+async def stream_video(video_id: str):
+    row = await asyncio.to_thread(media_catalog().get_video, video_id)
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"video_id desconocido: {video_id}",
+        )
+
+    try:
+        video_path = resolve_media_path(row["relative_path"])
+    except ValueError:
+        raise HTTPException(
+            status_code=404,
+            detail="el video no está dentro de la raíz de media",
+        ) from None
+
+    if not video_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="el archivo del video no existe en disco",
+        )
+
+    return FileResponse(
+        video_path,
+        media_type="video/mp4",
+        stat_result=video_path.stat(),
+        headers={"Content-Disposition": "inline"},
+    )
 
 
 # ---------------------------------------------------------------------------

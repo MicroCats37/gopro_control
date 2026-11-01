@@ -6,9 +6,14 @@ Servicio que corre en la Jetson AGX Orin.
 
 - API pública para el frontend
 - proxy/orquestación de comandos hacia la NX
+- façade de cámaras: conexión, estado, batería, grabación, streaming,
+  settings de video y media, sin exponer la IP privada de la NX
+- `GET /api/v1/cameras` enriquecido con estado real, batería, streaming,
+  `nx_online` y `webrtc_url`
+- catálogo SQLite de videos y API de consulta/playback con HTTP Range
 - retransmisión WebSocket de batería de cámaras
 - retransmisión WebSocket de sensores Raspberry vía NX
-- health check del Edge Gateway
+- health check de NX, MediaMTX, InfluxDB, catálogo y raíz de media
 - recepción de media en streaming desde la NX (`PUT /api/v1/storage/media/{camera_id}/{filename}`)
 - telemetría por frame a partir del GPMF del MP4
   (`POST /api/v1/media/{camera_id}/{filename}/telemetry/process`,
@@ -17,12 +22,110 @@ Servicio que corre en la Jetson AGX Orin.
 - alineación temporal del media: vídeo ↔ GPMF ↔ UTC con anchor GNSS
   (`GET /api/v1/media/{camera_id}/{filename}/time-alignment`)
 
+## Contrato frontend
+
+El frontend habla **solo** con la AGX. Nunca debe conocer `10.42.0.133`.
+
+| uso | URL |
+| --- | --- |
+| REST | `http://<AGX>:8000/api/v1/...` |
+| WebSocket sensores | `ws://<AGX>:8000/ws/sensors` |
+| WebSocket cámaras | `ws://<AGX>:8000/ws/cameras` |
+| WebSocket batería | `ws://<AGX>:8000/ws/cameras/{camera_id}/battery` |
+| WebRTC | `http://<AGX>:8889` + el path relativo de `webrtc_url` |
+
+`GET /api/v1/cameras` devuelve una lista con:
+
+```json
+{
+  "camera_id": "cam1",
+  "enabled": true,
+  "model": "HERO10 Black",
+  "serial": "678504",
+  "connected": true,
+  "recording": false,
+  "streaming": true,
+  "battery": {"battery_percent": 87, "charging": false},
+  "battery_percent": 87,
+  "nx_online": true,
+  "webrtc_url": "/webrtc/gopro_cam1"
+}
+```
+
+Si falla una consulta individual (estado, batería o streaming), el campo
+correspondiente queda en `null` y el error se describe en `errors`; una
+cámara desconectada no tumba la respuesta ni el backend.
+
+### Ejemplos
+
+```bash
+BASE=http://<AGX>:8000/api/v1
+
+curl "$BASE/cameras"
+curl -X POST "$BASE/cameras/cam1/connect"
+curl "$BASE/cameras/cam1/state"
+curl "$BASE/cameras/cam1/battery"
+curl -X POST "$BASE/cameras/cam1/record/start"
+curl -X POST "$BASE/cameras/cam1/record/stop"
+curl -X POST "$BASE/cameras/cam1/stream/start"
+curl "$BASE/cameras/cam1/stream/status"
+curl "$BASE/cameras/cam1/settings/video"
+curl -X PUT "$BASE/cameras/cam1/settings/video" \
+  -H 'Content-Type: application/json' -d '{"fps": 60}'
+curl "$BASE/cameras/cam1/media?type=video"
+curl -X POST "$BASE/cameras/cam1/media/transfer" \
+  -H 'Content-Type: application/json' \
+  -d '{"path": "100GOPRO/GX010673.MP4"}'
+
+curl "$BASE/videos?camera_id=cam1&limit=20"
+curl "$BASE/videos/<video_id>"
+curl -OJ "$BASE/videos/<video_id>/stream"
+curl -H 'Range: bytes=0-1048575' "$BASE/videos/<video_id>/stream" -o chunk.mp4
+```
+
+`playback_url` siempre es relativo (`/api/v1/videos/<video_id>/stream`).
+La API de videos nunca devuelve rutas absolutas del disco.
+
+## Catálogo de media
+
+- Raíz física: `AGX_MEDIA_ROOT` (`/home/jetson/gopro_media` en esta AGX).
+- Catálogo SQLite: `AGX_MEDIA_CATALOG_DB`, por defecto
+  `<AGX_MEDIA_ROOT>/catalog.db`.
+- El MP4 **no** se guarda en SQLite: solo metadatos y `relative_path`.
+- `video_id` es estable (UUID5 derivado del SHA256 en la primera
+  ingesta). Si se reemplaza el contenido de la misma ruta, la fila
+  conserva su `video_id` y actualiza SHA/metadatos.
+- Estructura por defecto: `camN/filename.MP4` para no romper la
+  transferencia ni la telemetría ya validadas.
+- Disposición opcional por fecha: `AGX_MEDIA_DATE_LAYOUT=1` escribe
+  `camN/YYYY-MM-DD/filename.MP4`; los históricos no se migran.
+- Transferencia: `.part` → SHA256 → `os.replace` atómico → `ffprobe` →
+  upsert en `videos` → `video_id`. Un SHA ya existente no duplica fila.
+- Recovery interno (no borra archivos):
+
+```bash
+python -m services.agx_core.media_recovery
+python -m services.agx_core.media_recovery --root /home/jetson/gopro_media
+```
+
+## Health
+
+`GET /health` comprueba de forma independiente:
+
+- `nx_gateway` / `edge_gateway_reachable`
+- `media_catalog`
+- `media_root`
+- `influx`
+- `mediamtx`
+
+El endpoint sigue respondiendo `200` con `ok: true` aunque una cámara o
+una dependencia no esté disponible; cada bloque informa su propio estado.
+
 ## Funciones reservadas para siguientes etapas
 
-- Media API central
 - fusión GPMF con los sensores de la Raspberry (ZED-F9R / NEO-M8P)
 - IA de detección de chispas
-- eventos y base de datos
+- eventos de negocio sobre el catálogo
 
 ## Ejecutar
 

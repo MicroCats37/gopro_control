@@ -83,6 +83,19 @@ uvicorn services.agx_core.app:app --host 0.0.0.0 --port 8000
 
 El frontend debe conectarse a la AGX.
 
+Con el servicio AGX Core activo:
+
+```text
+REST     http://<AGX>:8000/api/v1/...
+WS       ws://<AGX>:8000/ws/sensors
+WebRTC   http://<AGX>:8889 + webrtc_url de GET /api/v1/cameras
+Media    GET /api/v1/videos y /api/v1/videos/{video_id}/stream
+```
+
+El contrato completo, los ejemplos `curl` y las variables del catálogo
+están en `services/agx_core/README.md`. El frontend nunca debe usar la
+IP privada de la NX (`10.42.0.133`).
+
 ## Configuración
 
 - inventario GoPro: `config/cameras.json`

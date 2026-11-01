@@ -26,6 +26,7 @@ class NXGatewayClient:
         method: str,
         path: str,
         *,
+        params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         timeout: float = 15.0,
     ) -> Any:
@@ -33,6 +34,7 @@ class NXGatewayClient:
             response = await client.request(
                 method,
                 f"{self.http_base}{path}",
+                params=params,
                 json=json_body,
             )
             response.raise_for_status()
