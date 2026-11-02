@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import inspect
 import io
 import math
 import os
@@ -104,6 +105,10 @@ def _escape_tag(value: Any) -> str:
 def _escape_string(value: Any) -> str:
     text = str(value)
     return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _flux_string(value: Any) -> str:
+    return '"%s"' % _escape_string(value)
 
 
 def _format_field(value: Any) -> Optional[str]:
@@ -232,6 +237,7 @@ def _add_point(
     timestamp_ns: int,
     sample_id: Optional[str],
     delivery_mode: Optional[str],
+    session_id: Optional[str] = None,
 ) -> None:
     clean_fields = {
         key: value
@@ -245,6 +251,8 @@ def _add_point(
         for key, value in tags.items()
         if value is not None and str(value) != ""
     }
+    if session_id:
+        clean_tags["session_id"] = str(session_id)
     points.append(
         TelemetryPoint(
             measurement=measurement,
@@ -262,11 +270,13 @@ def build_points(
     *,
     agx_received_utc_ns: Optional[int] = None,
     nx_received_utc_ns: Optional[int] = None,
+    session_id: Optional[str] = None,
 ) -> List[TelemetryPoint]:
     """Convierte una muestra normalizada en los points de InfluxDB.
 
     ``timestamp`` de todos los points = ``source_utc_ns``. Las recepciones se
-    publican como campos de ``system_latency``, nunca como timestamp.
+    publican como campos de ``system_latency``, nunca como timestamp. Si hay
+    una sesión activa, ``session_id`` viaja como tag en todos los points.
     """
 
     normalized = normalize_sample(sample)
@@ -311,6 +321,7 @@ def build_points(
             source_ns,
             sample_id,
             delivery_mode,
+            session_id,
         )
 
     icm = normalized.get("icm20948")
@@ -341,6 +352,7 @@ def build_points(
             source_ns,
             sample_id,
             delivery_mode,
+            session_id,
         )
 
         window = icm.get("window")
@@ -366,6 +378,7 @@ def build_points(
                 source_ns,
                 sample_id,
                 delivery_mode,
+                session_id,
             )
 
     latency_fields: Dict[str, Any] = {
@@ -398,6 +411,7 @@ def build_points(
             source_ns,
             sample_id,
             delivery_mode,
+            session_id,
         )
 
     return points
@@ -502,6 +516,89 @@ def _parse_influx_time(value: str) -> Optional[int]:
     return epoch_s * 1_000_000_000 + int(fraction or "0")
 
 
+def _history_flux(
+    bucket: str,
+    measurement: str,
+    *,
+    from_ns: Optional[int],
+    to_ns: Optional[int],
+    limit: int,
+    session_id: Optional[str] = None,
+) -> str:
+    """Construye la consulta de historial con filtro de sesión server-side."""
+
+    start = _rfc3339_from_ns(from_ns if from_ns is not None else 0)
+    stop = _rfc3339_from_ns(to_ns if to_ns is not None else time.time_ns())
+    session_filter = ""
+    if session_id is not None:
+        session_filter = " and r.session_id == %s" % _flux_string(session_id)
+    # Sin ``group()``: agrupar todas las series mezcla float e int en la
+    # misma tabla y Flux falla con "schema collision". ``limit`` se aplica
+    # por tabla (campo); el recorte global se hace en Python.
+    return (
+        'from(bucket: "%s")\n'
+        '  |> range(start: %s, stop: %s)\n'
+        '  |> filter(fn: (r) => r._measurement == "%s"%s)\n'
+        '  |> sort(columns: ["_time"])\n'
+        "  |> limit(n: %d)\n"
+    ) % (bucket, start, stop, measurement, session_filter, int(limit))
+
+
+def _session_summary_flux(
+    bucket: str,
+    measurement: str,
+    session_id: str,
+) -> str:
+    """Cuenta y primer/último timestamp por measurement, sin traer muestras."""
+
+    return (
+        'from(bucket: "%s")\n'
+        "  |> range(start: 0)\n"
+        '  |> filter(fn: (r) => r._measurement == "%s"'
+        " and r.session_id == %s)\n"
+        '  |> keep(columns: ["_time"])\n'
+        "  |> group()\n"
+        '  |> unique(column: "_time")\n'
+        "  |> reduce(\n"
+        "      identity: {count: 0, "
+        "first: 1970-01-01T00:00:00Z, last: 1970-01-01T00:00:00Z},\n"
+        "      fn: (r, accumulator) => ({\n"
+        "          count: accumulator.count + 1,\n"
+        "          first: if accumulator.count == 0 then r._time "
+        "else accumulator.first,\n"
+        "          last: r._time,\n"
+        "      }),\n"
+        "  )\n"
+    ) % (bucket, measurement, _flux_string(session_id))
+
+
+def _parse_session_summary_csv(text: str) -> Dict[str, Any]:
+    lines = [line for line in text.splitlines() if line and not line.startswith("#")]
+    if not lines:
+        return {
+            "count": 0,
+            "first_utc_ns": None,
+            "last_utc_ns": None,
+        }
+    for row in csv.DictReader(io.StringIO("\n".join(lines))):
+        if row.get("count") in (None, ""):
+            continue
+        try:
+            count = int(float(row["count"]))
+        except (TypeError, ValueError):
+            continue
+        return {
+            "count": count,
+            "first_utc_ns": _parse_influx_time(row.get("first", "")),
+            "last_utc_ns": _parse_influx_time(row.get("last", "")),
+        }
+    return {
+        "count": 0,
+        "first_utc_ns": None,
+        "last_utc_ns": None,
+    }
+
+
 def _parse_value(field: str, value: str) -> Any:
     if value is None or value == "":
         return None
@@ -552,17 +649,20 @@ class InfluxStore:
         *,
         agx_received_utc_ns: Optional[int] = None,
         nx_received_utc_ns: Optional[int] = None,
+        session_id: Optional[str] = None,
     ) -> List[TelemetryPoint]:
         """Normaliza, construye points y aplica dedupe.
 
         Los points devueltos son los que hay que escribir. La clave de dedupe
-        es ``measurement+tags+source_utc_ns``.
+        es ``measurement+tags+source_utc_ns``; por eso una muestra escrita sin
+        sesión y otra con sesión no colisionan entre sí.
         """
 
         points = build_points(
             sample,
             agx_received_utc_ns=agx_received_utc_ns,
             nx_received_utc_ns=nx_received_utc_ns,
+            session_id=session_id,
         )
         fresh: List[TelemetryPoint] = []
         for point in points:
@@ -661,26 +761,27 @@ class InfluxStore:
         from_ns: Optional[int] = None,
         to_ns: Optional[int] = None,
         limit: int = 500,
+        session_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Lee un measurement y devuelve items en orden cronológico."""
+        """Lee un measurement y devuelve items en orden cronológico.
+
+        ``session_id`` se filtra en Flux, nunca descargando toda la serie
+        para filtrar en Python.
+        """
 
         if measurement not in _HISTORY_MEASUREMENTS:
             raise ValueError("measurement desconocido: %s" % measurement)
         if not self.enabled:
             raise RuntimeError("InfluxDB no configurado (falta INFLUX_TOKEN)")
 
-        start = _rfc3339_from_ns(from_ns if from_ns is not None else 0)
-        stop = _rfc3339_from_ns(to_ns if to_ns is not None else time.time_ns())
-        # Sin ``group()``: agrupar todas las series mezcla float e int en la
-        # misma tabla y Flux falla con "schema collision". ``limit`` se aplica
-        # por tabla (campo); el recorte global se hace en Python.
-        flux = (
-            'from(bucket: "%s")\n'
-            '  |> range(start: %s, stop: %s)\n'
-            '  |> filter(fn: (r) => r._measurement == "%s")\n'
-            '  |> sort(columns: ["_time"])\n'
-            "  |> limit(n: %d)\n"
-        ) % (self.config.bucket, start, stop, measurement, int(limit))
+        flux = _history_flux(
+            self.config.bucket,
+            measurement,
+            from_ns=from_ns,
+            to_ns=to_ns,
+            limit=limit,
+            session_id=session_id,
+        )
 
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.post(
@@ -697,6 +798,53 @@ class InfluxStore:
         items = _parse_flux_csv(response.text)
         items.sort(key=lambda item: item["source_utc_ns"])
         return items[: int(limit)]
+
+    async def session_summary(self, session_id: str) -> Dict[str, Any]:
+        """Conteo y extremos por measurement para una sesión.
+
+        Cada consulta agrega en InfluxDB y devuelve una sola fila; nunca se
+        descargan las muestras crudas.
+        """
+
+        result: Dict[str, Any] = {}
+        if not self.enabled:
+            for measurement in MEASUREMENTS:
+                result[measurement] = {
+                    "count": None,
+                    "first_utc_ns": None,
+                    "last_utc_ns": None,
+                    "error": "influx_disabled",
+                }
+            return result
+
+        for measurement in MEASUREMENTS:
+            flux = _session_summary_flux(
+                self.config.bucket,
+                measurement,
+                session_id,
+            )
+            try:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    response = await client.post(
+                        "%s/api/v2/query" % self.config.url,
+                        params={"org": self.config.org},
+                        headers={
+                            "Authorization": "Token %s" % self.config.token,
+                            "Content-Type": "application/vnd.flux",
+                            "Accept": "application/csv",
+                        },
+                        content=flux.encode("utf-8"),
+                    )
+                response.raise_for_status()
+                result[measurement] = _parse_session_summary_csv(response.text)
+            except Exception as exc:
+                result[measurement] = {
+                    "count": None,
+                    "first_utc_ns": None,
+                    "last_utc_ns": None,
+                    "error": "%s: %s" % (type(exc).__name__, exc),
+                }
+        return result
 
     async def counts(self) -> Dict[str, int]:
         """Número de points por measurement (para ``/storage/status``)."""
@@ -785,8 +933,14 @@ async def run_writer(
     store: InfluxStore,
     *,
     reconnect_delay_s: float = 2.0,
+    session_id_provider: Any = None,
 ) -> None:
-    """Consume ``/ws/sensors`` de la NX y escribe en InfluxDB."""
+    """Consume ``/ws/sensors`` de la NX y escribe en InfluxDB.
+
+    ``session_id_provider`` se consulta por muestra (sync o async). Si la
+    consulta falla o no hay sesión activa, el tag ``session_id`` queda
+    ausente y la escritura continúa.
+    """
 
     while True:
         store.stats.connections += 1
@@ -794,10 +948,19 @@ async def run_writer(
             async for sample in nx_client.websocket("/ws/sensors"):
                 received_ns = time.time_ns()
                 store.stats.samples_received += 1
+                session_id = None
+                if session_id_provider is not None:
+                    try:
+                        session_id = session_id_provider()
+                        if inspect.isawaitable(session_id):
+                            session_id = await session_id
+                    except Exception:
+                        session_id = None
                 try:
                     points = store.prepare(
                         sample,
                         agx_received_utc_ns=received_ns,
+                        session_id=session_id,
                     )
                 except ValueError as exc:
                     store.stats.samples_invalid += 1

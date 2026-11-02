@@ -21,6 +21,8 @@ Servicio que corre en la Jetson AGX Orin.
   `GET /api/v1/media/{camera_id}/{filename}/frames/{frame_index}/telemetry`)
 - alineación temporal del media: vídeo ↔ GPMF ↔ UTC con anchor GNSS
   (`GET /api/v1/media/{camera_id}/{filename}/time-alignment`)
+- sesiones, eventos, resumen y timeline por sesión
+- asociación automática de videos y telemetría a la sesión activa
 
 ## Contrato frontend
 
@@ -108,6 +110,140 @@ python -m services.agx_core.media_recovery
 python -m services.agx_core.media_recovery --root /home/jetson/gopro_media
 ```
 
+## Sesiones y eventos
+
+Una sesión agrupa los videos, eventos y telemetría de un recorrido o
+prueba. Solo puede existir una sesión `active` a la vez: un segundo
+`start` devuelve `409`. La sesión vive en el catálogo SQLite y sobrevive
+reinicios de la AGX; al arrancar se recupera la sesión activa y se
+registra un evento `system` con `metadata.event = "agx_restart"`.
+
+Estados:
+
+```text
+created -> active -> stopped | completed
+created | active -> aborted
+```
+
+| uso | endpoint |
+| --- | --- |
+| crear | `POST /api/v1/sessions` |
+| listar | `GET /api/v1/sessions?status=&limit=` |
+| activa | `GET /api/v1/sessions/active` |
+| detalle | `GET /api/v1/sessions/{session_id}` |
+| iniciar | `POST /api/v1/sessions/{session_id}/start` |
+| detener | `POST /api/v1/sessions/{session_id}/stop` |
+| abortar | `POST /api/v1/sessions/{session_id}/abort` |
+| resumen | `GET /api/v1/sessions/{session_id}/summary` |
+| timeline | `GET /api/v1/sessions/{session_id}/timeline?limit=1000` |
+
+Crear sesión:
+
+```bash
+curl -X POST "$BASE/sessions" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "Recorrido 2026-11-02",
+    "description": "Prueba de aceptación",
+    "display_name": "Recorrido AM",
+    "metadata": {"line": "L1"}
+  }'
+```
+
+`stop` acepta un cuerpo opcional para elegir el estado final:
+
+```bash
+curl -X POST "$BASE/sessions/<session_id>/stop" \
+  -H 'Content-Type: application/json' -d '{"status": "completed"}'
+```
+
+`abort` acepta `{"reason": "..."}`. El motivo queda como evento `system`.
+
+### Asociación automática
+
+- **Videos**: cualquier transferencia `PUT /api/v1/storage/media/...`
+  mientras hay sesión activa se asocia a esa sesión. Sin sesión,
+  `session_id` queda `null`. La transferencia nunca falla por un problema
+  de sesión.
+- **Telemetría**: con sesión activa, los measurements `gnss`, `imu`,
+  `vibration` y `system_latency` incluyen el tag `session_id`. Sin sesión
+  el tag no se escribe, por lo que los históricos no cambian.
+- **Eventos**: si `POST /api/v1/events` no recibe `session_id` y hay una
+  sesión activa, se asocia automáticamente.
+
+Filtros:
+
+```text
+GET /api/v1/videos?session_id=<session_id>
+GET /api/v1/history/gnss?session_id=<session_id>&from_ns=&to_ns=&limit=
+GET /api/v1/history/imu?session_id=<session_id>
+GET /api/v1/history/vibration?session_id=<session_id>
+GET /api/v1/history/system_latency?session_id=<session_id>
+GET /api/v1/events?session_id=<session_id>&event_type=&camera_id=&from_ns=&to_ns=&limit=
+GET /api/v1/events/{event_id}
+```
+
+El filtro `session_id` del historial se aplica en Flux, dentro de
+InfluxDB; nunca se descarga la serie completa para filtrar en Python.
+
+### Eventos
+
+Tipos iniciales: `manual`, `system`, `camera`, `spark_detection`. En esta
+etapa no hay IA: `spark_detection` solo está reservado en el contrato.
+
+```bash
+curl -X POST "$BASE/events" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "event_type": "manual",
+    "camera_id": "cam1",
+    "severity": "info",
+    "latitude": -12.0794,
+    "longitude": -77.0724,
+    "metadata": {"note": "inicio de recorrido"}
+  }'
+```
+
+Campos: `event_id`, `session_id`, `event_type`, `utc_ns`, `camera_id`,
+`video_id`, `frame_index`, `severity`, `confidence`, `latitude`,
+`longitude`, `metadata`, `created_at`.
+
+### Resumen y timeline
+
+`GET /api/v1/sessions/{session_id}/summary` devuelve la sesión, sus
+videos, el conteo de eventos por tipo y el conteo/extremos de telemetría
+por measurement. No incluye muestras crudas.
+
+`GET /api/v1/sessions/{session_id}/timeline` devuelve una secuencia
+ordenada por `utc_ns` con los tipos:
+
+```text
+session_start, video_start, event, video_end, session_stop
+```
+
+No incluye muestras IMU/GNSS: solo el recorrido de negocio. El límite de
+eventos se controla con `?limit=` (1..5000).
+
+### Flujo recomendado para el frontend
+
+1. `POST /api/v1/sessions` → `created`
+2. `POST /api/v1/sessions/{id}/start` → `active`
+3. operar: cámaras, transferencias, telemetría, `POST /api/v1/events`
+4. `POST /api/v1/sessions/{id}/stop` → `completed` o `stopped`
+5. `GET /api/v1/sessions/{id}/summary` y `/timeline`
+
+### Migración del catálogo
+
+La migración es idempotente y no recrea tablas:
+
+```bash
+python -m services.agx_core.catalog_migrate
+python -m services.agx_core.catalog_migrate --path /home/jetson/gopro_media/catalog.db
+```
+
+Añade `sessions`, `events`, `videos.session_id` y sus índices. Conserva
+los videos, SHA, `video_id`, rutas y metadatos existentes.
+
 ## Health
 
 `GET /health` comprueba de forma independiente:
@@ -117,9 +253,11 @@ python -m services.agx_core.media_recovery --root /home/jetson/gopro_media
 - `media_root`
 - `influx`
 - `mediamtx`
+- `session` (`active_session_id`, `status`, `started_at_utc_ns`)
 
-El endpoint sigue respondiendo `200` con `ok: true` aunque una cámara o
-una dependencia no esté disponible; cada bloque informa su propio estado.
+El endpoint sigue respondiendo `200` con `ok: true` aunque una cámara, una
+dependencia o la consulta de sesión no esté disponible; cada bloque informa
+su propio estado. `ok` nunca depende de que exista una sesión activa.
 
 ## Funciones reservadas para siguientes etapas
 

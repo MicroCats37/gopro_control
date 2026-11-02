@@ -1,7 +1,10 @@
 import asyncio
 import hashlib
+import json
 import os
 import shutil
+import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +20,7 @@ from fastapi import (
 from fastapi.responses import FileResponse
 import httpx
 
+from services.agx_core.catalog_schema import EVENT_TYPES, SESSION_STATUSES
 from services.agx_core.media_catalog import MediaCatalog
 from services.agx_core.media_storage import (
     CAMERA_ID_PATTERN,
@@ -28,6 +32,12 @@ from services.agx_core.media_storage import (
     resolve_media_path,
 )
 from services.agx_core.nx_client import NXGatewayClient
+from services.agx_core.session_store import (
+    EventStore,
+    SessionConflict,
+    SessionNotFound,
+    SessionStore,
+)
 from services.agx_core.telemetry_store import (
     MEASUREMENTS,
     InfluxStore,
@@ -54,6 +64,61 @@ def media_catalog() -> MediaCatalog:
     return MediaCatalog(catalog_path())
 
 
+def session_store() -> SessionStore:
+    return SessionStore(catalog_path())
+
+
+def event_store() -> EventStore:
+    return EventStore(catalog_path())
+
+
+def _validate_uuid(value: str, field: str) -> str:
+    try:
+        parsed = uuid.UUID(str(value))
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{field} inválido: {value}",
+        ) from exc
+    return str(parsed)
+
+
+def _validate_session_id(value: str) -> str:
+    return _validate_uuid(value, "session_id")
+
+
+def _session_or_404(session_id: str) -> dict:
+    session = session_store().get(session_id)
+    if session is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"session_id desconocido: {session_id}",
+        )
+    return session
+
+
+async def _active_session_id() -> str | None:
+    try:
+        active = await asyncio.to_thread(session_store().get_active)
+    except Exception:
+        return None
+    return active["session_id"] if active is not None else None
+
+
+def _recover_active_session() -> dict | None:
+    try:
+        return session_store().recover_active_session()
+    except Exception:
+        return None
+
+
+def _record_shutdown_event() -> dict | None:
+    try:
+        return session_store().record_shutdown_event()
+    except Exception:
+        return None
+
+
 def _sanitize_nx(value: str) -> str:
     """Evita filtrar la dirección privada de la NX al frontend."""
     text = str(value)
@@ -71,14 +136,26 @@ def _public_error(exc: BaseException) -> dict:
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    """Arranca el writer de telemetría mientras viva la API."""
+    """Recupera la sesión activa y arranca el writer de telemetría."""
+
+    recovered = await asyncio.to_thread(_recover_active_session)
+    application.state.recovered_active_session_id = (
+        recovered["session_id"] if recovered is not None else None
+    )
 
     writer_task = None
     if telemetry_store.enabled:
-        writer_task = asyncio.create_task(run_writer(nx, telemetry_store))
+        writer_task = asyncio.create_task(
+            run_writer(
+                nx,
+                telemetry_store,
+                session_id_provider=_active_session_id,
+            )
+        )
     try:
         yield
     finally:
+        await asyncio.to_thread(_record_shutdown_event)
         if writer_task is not None:
             writer_task.cancel()
             try:
@@ -155,6 +232,33 @@ async def _json_body(request: Request) -> dict:
     return payload
 
 
+async def _optional_json_body(request: Request) -> dict:
+    raw = await request.body()
+    if not raw or not raw.strip():
+        return {}
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="cuerpo JSON inválido",
+        ) from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="el cuerpo debe ser un objeto JSON",
+        )
+    return payload
+
+
+def _session_exception(exc: Exception) -> HTTPException:
+    if isinstance(exc, SessionNotFound):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, SessionConflict):
+        return HTTPException(status_code=409, detail=str(exc))
+    return HTTPException(status_code=400, detail=str(exc))
+
+
 async def _mediamtx_health() -> dict:
     base = os.getenv(
         "AGX_MEDIAMTX_API_URL",
@@ -200,6 +304,34 @@ def _media_root_health() -> dict:
     }
 
 
+def _session_health() -> dict:
+    """Estado de la sesión activa sin afectar el ``ok`` global del health."""
+
+    try:
+        active = session_store().get_active()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "active_session_id": None,
+            "status": None,
+            "started_at_utc_ns": None,
+            **_public_error(exc),
+        }
+    if active is None:
+        return {
+            "ok": True,
+            "active_session_id": None,
+            "status": None,
+            "started_at_utc_ns": None,
+        }
+    return {
+        "ok": True,
+        "active_session_id": active["session_id"],
+        "status": active["status"],
+        "started_at_utc_ns": active["started_at_utc_ns"],
+    }
+
+
 @app.get("/health")
 async def health():
     edge_result, influx_result, mediamtx_result = await asyncio.gather(
@@ -227,6 +359,7 @@ async def health():
         mediamtx = mediamtx_result
 
     catalog = await asyncio.to_thread(media_catalog().health)
+    session = await asyncio.to_thread(_session_health)
     root = _media_root_health()
 
     return {
@@ -239,6 +372,9 @@ async def health():
         "media_root": root,
         "influx": influx,
         "mediamtx": mediamtx,
+        "session": session,
+        "active_session_id": session.get("active_session_id"),
+        "active_session_status": session.get("status"),
     }
 
 
@@ -573,6 +709,18 @@ async def receive_media(
     video = None
     duplicate_sha = False
     catalog_error = None
+    session_error = None
+
+    # La asociación a la sesión activa es best-effort: una transferencia
+    # nunca debe fallar porque la consulta de sesión falle.
+    active_session = None
+    try:
+        active_session = await asyncio.to_thread(session_store().get_active)
+    except Exception as exc:
+        session_error = f"{type(exc).__name__}: {exc}"
+    active_session_id = (
+        active_session["session_id"] if active_session is not None else None
+    )
 
     try:
         outcome = await asyncio.to_thread(
@@ -583,11 +731,33 @@ async def receive_media(
             size_bytes=size_bytes,
             sha256=sha256,
             metadata=metadata,
+            session_id=active_session_id,
         )
         video = outcome["video"]
         duplicate_sha = bool(outcome["duplicate_sha"])
     except Exception as exc:
         catalog_error = f"{type(exc).__name__}: {exc}"
+
+    if (
+        video is not None
+        and active_session_id is not None
+        and video.get("session_id") is None
+    ):
+        try:
+            assigned = await asyncio.to_thread(
+                media_catalog().assign_session,
+                video["video_id"],
+                active_session_id,
+            )
+            if assigned:
+                refreshed = await asyncio.to_thread(
+                    media_catalog().get_video,
+                    video["video_id"],
+                )
+                if refreshed is not None:
+                    video = refreshed
+        except Exception as exc:
+            session_error = f"{type(exc).__name__}: {exc}"
 
     response = {
         "ok": True,
@@ -599,10 +769,13 @@ async def receive_media(
         "sha256": sha256,
         "metadata": metadata,
         "video_id": video["video_id"] if video is not None else None,
+        "session_id": video.get("session_id") if video is not None else None,
         "duplicate_sha": duplicate_sha,
     }
     if catalog_error is not None:
         response["catalog_error"] = catalog_error
+    if session_error is not None:
+        response["session_error"] = session_error
     return response
 
 
@@ -875,6 +1048,7 @@ def _video_payload(row: dict) -> dict:
 @app.get("/api/v1/videos")
 async def list_videos(
     camera_id: str | None = Query(default=None),
+    session_id: str | None = Query(default=None),
     from_ns: int | None = Query(default=None, ge=0),
     to_ns: int | None = Query(default=None, ge=0),
     limit: int = Query(default=100, ge=1, le=1000),
@@ -884,6 +1058,8 @@ async def list_videos(
             status_code=400,
             detail=f"camera_id inválido: {camera_id}",
         )
+    if session_id is not None:
+        session_id = _validate_session_id(session_id)
     if from_ns is not None and to_ns is not None and from_ns > to_ns:
         raise HTTPException(
             status_code=400,
@@ -893,6 +1069,7 @@ async def list_videos(
     rows = await asyncio.to_thread(
         media_catalog().list_videos,
         camera_id=camera_id,
+        session_id=session_id,
         from_ns=from_ns,
         to_ns=to_ns,
         limit=limit,
@@ -900,6 +1077,7 @@ async def list_videos(
 
     return {
         "ok": True,
+        "session_id": session_id,
         "count": len(rows),
         "items": [_video_payload(row) for row in rows],
     }
@@ -948,6 +1126,420 @@ async def stream_video(video_id: str):
 
 
 # ---------------------------------------------------------------------------
+# Sesiones y eventos: unidad de negocio que agrupa videos, telemetría y
+# eventos. Solo puede existir una sesión activa a la vez.
+# ---------------------------------------------------------------------------
+
+@app.post("/api/v1/sessions", status_code=201)
+async def create_session(request: Request):
+    payload = await _json_body(request)
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise HTTPException(status_code=400, detail="name es obligatorio")
+    try:
+        session = await asyncio.to_thread(
+            session_store().create,
+            name=name,
+            description=payload.get("description"),
+            display_name=payload.get("display_name"),
+            metadata=payload.get("metadata"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "session": session}
+
+
+@app.get("/api/v1/sessions")
+async def list_sessions(
+    status: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=1000),
+):
+    try:
+        items = await asyncio.to_thread(
+            session_store().list_sessions,
+            status=status,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@app.get("/api/v1/sessions/active")
+async def active_session():
+    session = await asyncio.to_thread(session_store().get_active)
+    return {
+        "ok": True,
+        "active_session_id": (
+            session["session_id"] if session is not None else None
+        ),
+        "session": session,
+    }
+
+
+@app.get("/api/v1/sessions/{session_id}")
+async def get_session(session_id: str):
+    session_id = _validate_session_id(session_id)
+    session = await asyncio.to_thread(session_store().get, session_id)
+    if session is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"session_id desconocido: {session_id}",
+        )
+    return {"ok": True, "session": session}
+
+
+@app.post("/api/v1/sessions/{session_id}/start")
+async def start_session(session_id: str):
+    session_id = _validate_session_id(session_id)
+    try:
+        session = await asyncio.to_thread(
+            session_store().start,
+            session_id,
+        )
+    except (SessionNotFound, SessionConflict, ValueError) as exc:
+        raise _session_exception(exc) from exc
+    return {"ok": True, "session": session}
+
+
+@app.post("/api/v1/sessions/{session_id}/stop")
+async def stop_session(session_id: str, request: Request):
+    session_id = _validate_session_id(session_id)
+    payload = await _optional_json_body(request)
+    final_status = payload.get("status", "completed")
+    try:
+        session = await asyncio.to_thread(
+            session_store().stop,
+            session_id,
+            final_status=final_status,
+        )
+    except SessionNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SessionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "session": session}
+
+
+@app.post("/api/v1/sessions/{session_id}/abort")
+async def abort_session(session_id: str, request: Request):
+    session_id = _validate_session_id(session_id)
+    payload = await _optional_json_body(request)
+    try:
+        session = await asyncio.to_thread(
+            session_store().abort,
+            session_id,
+        )
+    except SessionNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SessionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    reason = payload.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        try:
+            await asyncio.to_thread(
+                event_store().create,
+                session_id=session_id,
+                event_type="system",
+                utc_ns=session["ended_at_utc_ns"] or time.time_ns(),
+                severity="warning",
+                metadata={
+                    "event": "session_aborted",
+                    "reason": reason.strip()[:500],
+                },
+            )
+        except Exception:
+            pass
+    return {"ok": True, "session": session}
+
+
+@app.get("/api/v1/sessions/{session_id}/summary")
+async def session_summary(session_id: str, request: Request):
+    session_id = _validate_session_id(session_id)
+    session = await asyncio.to_thread(session_store().get, session_id)
+    if session is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"session_id desconocido: {session_id}",
+        )
+
+    videos = await asyncio.to_thread(
+        media_catalog().list_videos,
+        session_id=session_id,
+        limit=1000,
+    )
+    video_count = await asyncio.to_thread(
+        media_catalog().count_videos,
+        session_id,
+    )
+    events = await asyncio.to_thread(event_store().summary, session_id)
+
+    store = _telemetry_store(request)
+    telemetry: dict = {
+        measurement: {
+            "count": None,
+            "first_utc_ns": None,
+            "last_utc_ns": None,
+            "error": "unavailable",
+        }
+        for measurement in MEASUREMENTS
+    }
+    if store.enabled and hasattr(store, "session_summary"):
+        try:
+            telemetry = await store.session_summary(session_id)
+        except Exception as exc:
+            telemetry = {
+                measurement: {
+                    "count": None,
+                    "first_utc_ns": None,
+                    "last_utc_ns": None,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+                for measurement in MEASUREMENTS
+            }
+
+    candidates: list[int] = []
+    for value in (
+        session.get("started_at_utc_ns"),
+        session.get("ended_at_utc_ns"),
+        events.get("first_utc_ns"),
+        events.get("last_utc_ns"),
+    ):
+        if value is not None:
+            candidates.append(int(value))
+    for video in videos:
+        for key in ("start_utc_ns", "end_utc_ns"):
+            if video.get(key) is not None:
+                candidates.append(int(video[key]))
+    for item in telemetry.values():
+        if not isinstance(item, dict):
+            continue
+        for key in ("first_utc_ns", "last_utc_ns"):
+            if item.get(key) is not None:
+                candidates.append(int(item[key]))
+
+    return {
+        "ok": True,
+        "session": session,
+        "videos": {
+            "count": video_count,
+            "items": [_video_payload(video) for video in videos],
+        },
+        "events": events,
+        "telemetry": telemetry,
+        "first_utc_ns": min(candidates) if candidates else None,
+        "last_utc_ns": max(candidates) if candidates else None,
+    }
+
+
+@app.get("/api/v1/sessions/{session_id}/timeline")
+async def session_timeline(
+    session_id: str,
+    limit: int = Query(default=1000, ge=1, le=5000),
+):
+    session_id = _validate_session_id(session_id)
+    session = await asyncio.to_thread(session_store().get, session_id)
+    if session is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"session_id desconocido: {session_id}",
+        )
+
+    videos = await asyncio.to_thread(
+        media_catalog().list_videos,
+        session_id=session_id,
+        limit=1000,
+    )
+    events = await asyncio.to_thread(
+        event_store().list_events,
+        session_id=session_id,
+        limit=limit,
+        ascending=True,
+    )
+
+    priority = {
+        "session_start": 0,
+        "video_start": 1,
+        "event": 2,
+        "video_end": 3,
+        "session_stop": 4,
+    }
+    items: list[dict] = []
+
+    if session.get("started_at_utc_ns") is not None:
+        items.append(
+            {
+                "utc_ns": int(session["started_at_utc_ns"]),
+                "kind": "session_start",
+                "session_id": session_id,
+                "status": "active",
+            }
+        )
+
+    for video in videos:
+        base = {
+            "session_id": session_id,
+            "video_id": video["video_id"],
+            "camera_id": video["camera_id"],
+            "filename": video["filename"],
+        }
+        if video.get("start_utc_ns") is not None:
+            items.append(
+                {
+                    **base,
+                    "utc_ns": int(video["start_utc_ns"]),
+                    "kind": "video_start",
+                }
+            )
+        if video.get("end_utc_ns") is not None:
+            items.append(
+                {
+                    **base,
+                    "utc_ns": int(video["end_utc_ns"]),
+                    "kind": "video_end",
+                }
+            )
+
+    for event in events:
+        items.append(
+            {
+                "utc_ns": int(event["utc_ns"]),
+                "kind": "event",
+                "session_id": event["session_id"],
+                "event_id": event["event_id"],
+                "event_type": event["event_type"],
+                "camera_id": event["camera_id"],
+                "video_id": event["video_id"],
+                "frame_index": event["frame_index"],
+                "severity": event["severity"],
+                "confidence": event["confidence"],
+                "latitude": event["latitude"],
+                "longitude": event["longitude"],
+                "metadata": event["metadata"],
+            }
+        )
+
+    if session.get("ended_at_utc_ns") is not None:
+        items.append(
+            {
+                "utc_ns": int(session["ended_at_utc_ns"]),
+                "kind": "session_stop",
+                "session_id": session_id,
+                "status": session["status"],
+            }
+        )
+
+    items.sort(key=lambda item: (item["utc_ns"], priority[item["kind"]]))
+    return {
+        "ok": True,
+        "session_id": session_id,
+        "count": len(items),
+        "event_limit": limit,
+        "items": items,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Eventos: manual/system/camera/spark_detection. En esta etapa no hay IA.
+# ---------------------------------------------------------------------------
+
+@app.post("/api/v1/events", status_code=201)
+async def create_event(request: Request):
+    payload = await _json_body(request)
+    session_id = payload.get("session_id")
+    if session_id is not None:
+        session_id = _validate_session_id(session_id)
+    else:
+        active = await asyncio.to_thread(session_store().get_active)
+        session_id = active["session_id"] if active is not None else None
+
+    camera_id = payload.get("camera_id")
+    if camera_id is not None and not CAMERA_ID_PATTERN.fullmatch(str(camera_id)):
+        raise HTTPException(
+            status_code=400,
+            detail=f"camera_id inválido: {camera_id}",
+        )
+
+    try:
+        event = await asyncio.to_thread(
+            event_store().create,
+            event_type=payload.get("event_type"),
+            session_id=session_id,
+            utc_ns=payload.get("utc_ns"),
+            camera_id=camera_id,
+            video_id=payload.get("video_id"),
+            frame_index=payload.get("frame_index"),
+            severity=payload.get("severity"),
+            confidence=payload.get("confidence"),
+            latitude=payload.get("latitude"),
+            longitude=payload.get("longitude"),
+            metadata=payload.get("metadata"),
+        )
+    except SessionNotFound as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"session_id inválido: {exc}",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "event": event}
+
+
+@app.get("/api/v1/events")
+async def list_events(
+    session_id: str | None = Query(default=None),
+    event_type: str | None = Query(default=None),
+    camera_id: str | None = Query(default=None),
+    from_ns: int | None = Query(default=None, ge=0),
+    to_ns: int | None = Query(default=None, ge=0),
+    limit: int = Query(default=100, ge=1, le=5000),
+):
+    if session_id is not None:
+        session_id = _validate_session_id(session_id)
+    if camera_id is not None and not CAMERA_ID_PATTERN.fullmatch(camera_id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"camera_id inválido: {camera_id}",
+        )
+    if from_ns is not None and to_ns is not None and from_ns > to_ns:
+        raise HTTPException(
+            status_code=400,
+            detail="from_ns no puede ser mayor que to_ns",
+        )
+    try:
+        items = await asyncio.to_thread(
+            event_store().list_events,
+            session_id=session_id,
+            event_type=event_type,
+            camera_id=camera_id,
+            from_ns=from_ns,
+            to_ns=to_ns,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "session_id": session_id,
+        "count": len(items),
+        "items": items,
+    }
+
+
+@app.get("/api/v1/events/{event_id}")
+async def get_event(event_id: str):
+    event_id = _validate_uuid(event_id, "event_id")
+    event = await asyncio.to_thread(event_store().get, event_id)
+    if event is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"event_id desconocido: {event_id}",
+        )
+    return {"ok": True, "event": event}
+
+
+# ---------------------------------------------------------------------------
 # Sensores: por ahora la AGX consulta y retransmite lo que la NX recibe
 # de la Raspberry. La fusión temporal se implementará posteriormente aquí.
 # ---------------------------------------------------------------------------
@@ -978,6 +1570,7 @@ async def telemetry_history(
     request: Request,
     from_ns: int | None = Query(None, ge=0),
     to_ns: int | None = Query(None, ge=0),
+    session_id: str | None = Query(None),
     limit: int = Query(500, ge=1, le=5000),
 ):
     if measurement not in MEASUREMENTS:
@@ -988,6 +1581,8 @@ async def telemetry_history(
                 f"Válidos: {', '.join(MEASUREMENTS)}"
             ),
         )
+    if session_id is not None:
+        session_id = _validate_session_id(session_id)
     if from_ns is not None and to_ns is not None and from_ns > to_ns:
         raise HTTPException(
             status_code=400,
@@ -1002,12 +1597,21 @@ async def telemetry_history(
         )
 
     try:
-        items = await store.history(
-            measurement,
-            from_ns=from_ns,
-            to_ns=to_ns,
-            limit=limit,
-        )
+        if session_id is None:
+            items = await store.history(
+                measurement,
+                from_ns=from_ns,
+                to_ns=to_ns,
+                limit=limit,
+            )
+        else:
+            items = await store.history(
+                measurement,
+                from_ns=from_ns,
+                to_ns=to_ns,
+                limit=limit,
+                session_id=session_id,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
@@ -1021,6 +1625,7 @@ async def telemetry_history(
         "measurement": measurement,
         "from_ns": from_ns,
         "to_ns": to_ns,
+        "session_id": session_id,
         "limit": limit,
         "count": len(items),
         "items": items,

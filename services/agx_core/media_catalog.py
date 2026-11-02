@@ -10,38 +10,12 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from contextlib import closing
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-VIDEO_NAMESPACE = uuid.UUID("e5b3f4a2-6c1d-5f4e-9a7b-2d8c0e1f3a45")
+from services.agx_core.catalog_schema import initialize_catalog, utc_now_iso
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS videos (
-    video_id TEXT PRIMARY KEY,
-    camera_id TEXT NOT NULL,
-    filename TEXT NOT NULL,
-    relative_path TEXT NOT NULL UNIQUE,
-    size_bytes INTEGER NOT NULL DEFAULT 0,
-    sha256 TEXT NOT NULL,
-    start_utc_ns INTEGER,
-    end_utc_ns INTEGER,
-    duration_s REAL,
-    width INTEGER,
-    height INTEGER,
-    fps REAL,
-    codec TEXT,
-    telemetry_processed INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_videos_sha256
-    ON videos(sha256);
-CREATE INDEX IF NOT EXISTS idx_videos_camera_time
-    ON videos(camera_id, start_utc_ns);
-CREATE INDEX IF NOT EXISTS idx_videos_start
-    ON videos(start_utc_ns);
-"""
+VIDEO_NAMESPACE = uuid.UUID("e5b3f4a2-6c1d-5f4e-9a7b-2d8c0e1f3a45")
 
 
 def video_id_for_sha(sha256: str) -> str:
@@ -49,11 +23,7 @@ def video_id_for_sha(sha256: str) -> str:
 
 
 def _utc_now() -> str:
-    return (
-        datetime.now(timezone.utc)
-        .isoformat(timespec="microseconds")
-        .replace("+00:00", "Z")
-    )
+    return utc_now_iso()
 
 
 class MediaCatalog:
@@ -74,7 +44,7 @@ class MediaCatalog:
             connection = sqlite3.connect(self.path, timeout=5.0)
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA busy_timeout=5000")
-            connection.executescript(SCHEMA)
+            initialize_catalog(connection)
         connection.row_factory = sqlite3.Row
         return connection
 
@@ -87,6 +57,7 @@ class MediaCatalog:
         size_bytes: int,
         sha256: str,
         metadata: dict[str, Any] | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Registra un video o devuelve el existente si el SHA ya está.
 
@@ -108,6 +79,7 @@ class MediaCatalog:
             "height": meta.get("height"),
             "fps": meta.get("fps"),
             "codec": meta.get("codec"),
+            "session_id": session_id,
         }
 
         with closing(self._connect()) as connection:
@@ -145,6 +117,7 @@ class MediaCatalog:
                                 fps = ?,
                                 codec = ?,
                                 telemetry_processed = 0,
+                                session_id = COALESCE(session_id, ?),
                                 updated_at = ?
                             WHERE relative_path = ?
                             """,
@@ -160,6 +133,7 @@ class MediaCatalog:
                                 values["height"],
                                 values["fps"],
                                 values["codec"],
+                                values["session_id"],
                                 now,
                                 relative_path,
                             ),
@@ -172,8 +146,9 @@ class MediaCatalog:
                                 video_id, camera_id, filename, relative_path,
                                 size_bytes, sha256, start_utc_ns, end_utc_ns,
                                 duration_s, width, height, fps, codec,
-                                telemetry_processed, created_at, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                                telemetry_processed, session_id, created_at,
+                                updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                             """,
                             (
                                 video_id_for_sha(sha256),
@@ -189,6 +164,7 @@ class MediaCatalog:
                                 values["height"],
                                 values["fps"],
                                 values["codec"],
+                                values["session_id"],
                                 now,
                                 now,
                             ),
@@ -254,6 +230,7 @@ class MediaCatalog:
         self,
         *,
         camera_id: str | None = None,
+        session_id: str | None = None,
         from_ns: int | None = None,
         to_ns: int | None = None,
         limit: int = 100,
@@ -267,6 +244,9 @@ class MediaCatalog:
         if camera_id is not None:
             clauses.append("camera_id = ?")
             parameters.append(camera_id)
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            parameters.append(session_id)
         if from_ns is not None:
             clauses.append("start_utc_ns IS NOT NULL AND start_utc_ns >= ?")
             parameters.append(from_ns)
@@ -290,11 +270,39 @@ class MediaCatalog:
         return [dict(row) for row in rows]
 
     def count(self) -> int:
+        return self.count_videos()
+
+    def count_videos(self, session_id: str | None = None) -> int:
         if not self.path.exists():
             return 0
         with closing(self._connect(readonly=True)) as connection:
-            row = connection.execute("SELECT COUNT(*) FROM videos").fetchone()
+            if session_id is None:
+                row = connection.execute(
+                    "SELECT COUNT(*) FROM videos"
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT COUNT(*) FROM videos WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
         return int(row[0]) if row is not None else 0
+
+    def assign_session(self, video_id: str, session_id: str) -> bool:
+        """Asocia un video a una sesión sin sobrescribir una ya asignada."""
+
+        if not self.path.exists():
+            return False
+        with closing(self._connect()) as connection:
+            with connection:
+                cursor = connection.execute(
+                    """
+                    UPDATE videos
+                    SET session_id = ?, updated_at = ?
+                    WHERE video_id = ? AND session_id IS NULL
+                    """,
+                    (session_id, _utc_now(), video_id),
+                )
+        return cursor.rowcount > 0
 
     def mark_telemetry_processed(
         self,
