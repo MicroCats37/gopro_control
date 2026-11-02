@@ -474,6 +474,8 @@ class EventStore(_CatalogConnection):
         session_id: str | None = None,
         event_type: str | None = None,
         camera_id: str | None = None,
+        video_id: str | None = None,
+        frame_index: int | None = None,
         from_ns: int | None = None,
         to_ns: int | None = None,
         limit: int = 100,
@@ -492,6 +494,12 @@ class EventStore(_CatalogConnection):
         if camera_id is not None:
             clauses.append("camera_id = ?")
             parameters.append(camera_id)
+        if video_id is not None:
+            clauses.append("video_id = ?")
+            parameters.append(video_id)
+        if frame_index is not None:
+            clauses.append("frame_index = ?")
+            parameters.append(int(frame_index))
         if from_ns is not None:
             clauses.append("utc_ns >= ?")
             parameters.append(int(from_ns))

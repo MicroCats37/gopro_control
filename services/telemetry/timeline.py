@@ -764,11 +764,20 @@ def _frame_alignment_block(alignment: TimeAlignment) -> dict[str, Any]:
         "time_origin_method": alignment.time_origin_method,
         "time_origin_confidence": alignment.time_origin_confidence,
         "inferred_camera_timezone": alignment.inferred_camera_timezone,
+        "timezone_confidence": alignment.timezone_confidence,
+        "utc_offset_raw_s": alignment.utc_offset_raw_s,
         "clock_residual_s": (
             alignment.clock_residual_ns / 1e9
             if alignment.clock_residual_ns is not None
             else None
         ),
+        "gpsu_anchor_count": alignment.gpsu_anchor_count,
+        "gpsu_residual_p90_ms": alignment.gpsu_residual_p90_ms,
+        "gpsu_residual_spread_ms": alignment.gpsu_residual_spread_ms,
+        "gpsu_first": alignment.gpsu_first,
+        "gpsu_last": alignment.gpsu_last,
+        "gpmf_video_skew_ms": alignment.gpmf_video_skew_ms,
+        "gpmf_to_video_drift_ppm": alignment.gpmf_to_video_drift_ppm,
         "gpmf_to_video_offset_by_stream_ns": dict(
             alignment.gpmf_to_video_offset_by_stream_ns
         ),

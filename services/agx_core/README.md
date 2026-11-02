@@ -23,6 +23,11 @@ Servicio que corre en la Jetson AGX Orin.
   (`GET /api/v1/media/{camera_id}/{filename}/time-alignment`)
 - sesiones, eventos, resumen y timeline por sesión
 - asociación automática de videos y telemetría a la sesión activa
+- fusión temporal frame ↔ GNSS/IMU/vibración/eventos
+  (`GET /api/v1/videos/{video_id}/frames/{frame_index}/context`,
+  `GET /api/v1/videos/{video_id}/frames/{frame_index}/time`,
+  `GET /api/v1/videos/{video_id}/frame-at`,
+  `GET /api/v1/fusion/context`)
 
 ## Contrato frontend
 
@@ -261,7 +266,6 @@ su propio estado. `ok` nunca depende de que exista una sesión activa.
 
 ## Funciones reservadas para siguientes etapas
 
-- fusión GPMF con los sensores de la Raspberry (ZED-F9R / NEO-M8P)
 - IA de detección de chispas
 - eventos de negocio sobre el catálogo
 
@@ -352,3 +356,208 @@ GET /api/v1/storage/status
 ```
 
 Los items se devuelven en orden cronológico (`source_utc_ns` ascendente).
+
+## Fusión temporal frame ↔ telemetría
+
+La fusión une el timeline del MP4 con GNSS, IMU, vibración y eventos. El
+instante de unión es siempre `frame_utc_ns`; **nunca** la hora de recepción
+de la NX o la AGX.
+
+### Timeline de frames
+
+El timeline se persiste en `<video>.frames.jsonl`, generado por
+`POST /api/v1/media/{camera_id}/{filename}/telemetry/process`. Cada línea
+conserva el PTS real del contenedor y el UTC derivado del anchor GNSS
+`GPSU`:
+
+```text
+utc_ns(frame) = video_start_utc_ns + pts_time_exacto
+video_start_utc_ns = mediana( GPSU_b - (STMP_b + offset_b) )
+```
+
+No se reconstruye si el sidecar ya existe:
+
+- `< 8 MiB`: se carga completo en memoria y se cachea por `(ruta, mtime,
+  tamaño)`.
+- `>= 8 MiB`: se construye un índice de offsets en memoria y cada frame se
+  lee a demanda. La búsqueda por UTC usa un array ordenado con `bisect`.
+- Sin sidecar: fallback `fps_fallback` con `duration_s`/`fps` del catálogo o
+  de ffprobe. Se marca `timestamp_source="fps_fallback"` y
+  `timestamp_quality="low"`; nunca se presenta como GNSS.
+
+Tamaño orientativo del sidecar: ~1.5 KB por frame (incluye posición y
+muestras GPMF del frame). A 120 fps son ~180 KB/s (~648 MB/hora); a 30 fps
+~162 MB/hora. El índice en memoria de un sidecar grande ocupa ~32 bytes por
+frame, no el JSON completo.
+
+### Endpoints
+
+| uso | endpoint |
+| --- | --- |
+| tiempo de un frame | `GET /api/v1/videos/{video_id}/frames/{frame_index}/time` |
+| UTC → frame | `GET /api/v1/videos/{video_id}/frame-at?utc_ns=` |
+| contexto del frame | `GET /api/v1/videos/{video_id}/frames/{frame_index}/context` |
+| contexto por UTC | `GET /api/v1/fusion/context?utc_ns=&session_id=&video_id=&camera_id=` |
+
+`/time` devuelve `frame_index`, `utc_ns`, `time_s`, `timestamp_source`,
+`confidence`, `frame_count` y el modelo de tiempo (`timing_model`,
+`residual_p90_ms`, `drift_ppm`).
+
+`/frame-at` devuelve el frame más cercano y `delta_ns = utc_ns -
+frame_utc_ns`. Si el timeline no tiene UTC devuelve `frame_index=null` y
+`confidence="unavailable"`; no inventa un instante.
+
+`/context` devuelve:
+
+```json
+{
+  "video_id": "...",
+  "session_id": "...",
+  "camera_id": "cam1",
+  "frame_index": 228,
+  "frame": {
+    "frame_index": 228,
+    "frame_pts": 7600760,
+    "frame_time_s": 7.574233,
+    "frame_utc_ns": 1793494378566148597,
+    "timestamp_source": "gpmf_gpsu_anchor",
+    "timestamp_quality": "high",
+    "fps_nominal": 29.97002997002997,
+    "fps_measured": 29.97,
+    "raw_creation_time": "2026-10-31T19:51:50Z",
+    "inferred_correction_s": 18060.99,
+    "timezone_correction_s": 18000.0,
+    "clock_residual_s": 60.99,
+    "gnss_anchor_utc_ns": 1793494370991915264,
+    "residual_p90_ms": 2.07,
+    "drift_ppm": 744.8,
+    "gopro_gpmf": {"position": {}, "accel": {}, "gyro": {}}
+  },
+  "gnss": {
+    "available": true,
+    "method": "interpolated",
+    "source": "zed_f9r_gnss",
+    "lat": -12.08,
+    "lon": -77.07,
+    "interpolation_fraction": 0.5,
+    "before_utc_ns": 0,
+    "after_utc_ns": 0,
+    "age_before_ms": 50.0,
+    "age_after_ms": 50.0,
+    "gap_ms": 100.0,
+    "quality": {
+      "level": "good",
+      "fix_type": 3,
+      "gnss_fix_ok": true,
+      "num_sv": 22,
+      "h_acc_m": 3.5,
+      "gap_ms": 100.0
+    }
+  },
+  "imu": {"available": true, "nearest_sample": {}, "delta_ms": 0.0, "count": 1,
+          "accel_rms": 9.8, "gyro_rms": 1.0, "samples": []},
+  "vibration": {"available": true, "match": {}, "delta_ms": 0.0, "count": 1,
+                "rms": 1.01, "peak": 1.04, "peak_to_peak": 0.08},
+  "latency": {"available": true, "diagnostic_only": true,
+              "source_to_agx_ms": 20.0},
+  "events": {"items": [], "exact_count": 0, "temporal_count": 0,
+             "tolerance_ms": 50, "session_scoped": true},
+  "fusion": {
+    "frame_to_gnss_delta_ms": 0.0,
+    "frame_to_imu_delta_ms": 0.0,
+    "frame_to_vibration_delta_ms": 0.0,
+    "session_scoped": true,
+    "session_scope": "video_session",
+    "influx_windows": {"gnss_ms": 2000, "imu_ms": 50,
+                       "vibration_ms": 500, "latency_ms": 50},
+    "query_errors": {},
+    "quality": {"level": "high", "components": {...}, "rule": "..."}
+  }
+}
+```
+
+### Reglas de fusión
+
+- **Frame**: `frame_utc_ns` sale del PTS del contenedor + anchor GNSS. El
+  `creation_time` del MP4 es hora local mal etiquetada como `Z`: solo se usa
+  para inferir la zona horaria, nunca como UTC. No hay ningún `+5 h`
+  hardcodeado; la corrección sale de `GPSU`.
+- **GNSS**: se consulta Influx en ±2 s. Se interpola lat/lon/alt/velocidad/
+  rumbo solo si hay muestras válidas antes y después, de la misma fuente y
+  con hueco ≤ `GNSS_MAX_INTERPOLATION_GAP_MS` (2000 ms). Si no, se usa la
+  muestra más cercana dentro de `GNSS_NEAREST_MAX_MS`; si no hay, el frame
+  se devuelve con `gnss.available=false`. Un fix inválido (ZED-F9R en
+  `INITIALIZING`) no se convierte en `dead_reckoning`: se conserva la fuente
+  real y `quality.level="invalid"`.
+- **IMU**: se consulta ±50 ms; `nearest_sample` y, si se pide
+  `imu_window_ms=N`, agregado `count`, `accel_rms`, `gyro_rms` y como máximo
+  8 muestras (nunca cientos).
+- **Vibración**: se consulta ±500 ms; `match`, `delta_ms` y, si se pide
+  `vibration_window_ms=N`, `rms`, `peak`, `peak_to_peak` y
+  `window_start_utc_ns`/`window_end_utc_ns`.
+- **Eventos**: exactos por `video_id == video_id AND frame_index ==
+  frame_index`; además temporales por `|utc_ns - frame_utc_ns| <=
+  EVENT_MATCH_TOLERANCE_MS` (50 ms). Cada item lleva
+  `match_type="exact_frame_match"` o `"temporal_match"`.
+- **Sesión**: si `videos.session_id` no es `null`, telemetría y eventos se
+  filtran por ese `session_id` en Influx/SQLite (`session_scoped=true`). Si
+  el vídeo no tiene sesión, se usa la ventana temporal global
+  (`session_scope="global_temporal"`, `session_scoped=false`). No se mezcla
+  una sesión con datos globales.
+- **Latencia**: `nx_received_utc_ns`, `agx_received_utc_ns`,
+  `source_to_nx_ms`, `nx_to_agx_ms` y `source_to_agx_ms` son solo
+  diagnóstico. Nunca sustituyen a `frame_utc_ns`.
+
+### Calidad
+
+La calidad del frame y la del GNSS son campos separados:
+
+| campo | valores | regla |
+| --- | --- | --- |
+| `frame.timestamp_quality` | `high` | `GPSU` + origen high + residual p90 ≤ 25 ms + deriva ≤ 5000 ppm |
+| | `medium` | `GPSU` + origen high/medium + residual p90 ≤ 150 ms + deriva ≤ 5000 ppm |
+| | `low` | `creation_time`, `fps_fallback` o peor residual/deriva |
+| | `unavailable` | sin UTC |
+| `gnss.quality.level` | `good` | fix válido, fix_type ≥ 3, h_acc ≤ 5 m y hueco dentro del máximo |
+| | `degraded` | fix válido con peor precisión o ventana dudosa |
+| | `invalid` | hay muestra pero no es un fix utilizable |
+| | `unavailable` | sin muestras en la ventana |
+
+Calidad global (`fusion.quality.level`), regla explícita:
+
+```text
+high        = frame high + GNSS good + IMU + vibración
+medium      = frame high/medium + GNSS good/degraded
+              (o frame high + IMU + vibración sin GNSS)
+low         = parcial o degradado
+unavailable = sin tiempo de frame y sin telemetría
+```
+
+### Variables de fusión
+
+| variable | defecto | significado |
+| --- | --- | --- |
+| `GNSS_MAX_INTERPOLATION_GAP_MS` | `2000` | hueco máximo para interpolar |
+| `GNSS_NEAREST_MAX_MS` | `2000` | distancia máxima para aceptar un fix aislado |
+| `EVENT_MATCH_TOLERANCE_MS` | `50` | tolerancia de asociación temporal de eventos |
+
+### Límites y errores
+
+- `frame_index < 0` o `>= frame_count`: HTTP `416` con
+  `Content-Range: frames */<frame_count>` y detalle
+  `{"error":"frame_out_of_range", "frame_index", "frame_count"}`.
+- `video_id` desconocido: HTTP `404`.
+- Timeline inexistente o ruta de media inválida: HTTP `404`.
+- Influx deshabilitado o con error: el contexto responde `200`, el bloque
+  afectado queda `available=false` y el motivo aparece en
+  `fusion.query_errors`. Un fallo de telemetría no tumba el frame.
+
+Ejemplos:
+
+```bash
+BASE=http://<AGX>:8000/api/v1
+curl "$BASE/videos/<video_id>/frames/0/time"
+curl "$BASE/videos/<video_id>/frame-at?utc_ns=1793494378566148597"
+curl "$BASE/videos/<video_id>/frames/0/context?imu_window_ms=20&vibration_window_ms=200"
+curl "$BASE/fusion/context?utc_ns=1793494378566148597&camera_id=cam1"
+```

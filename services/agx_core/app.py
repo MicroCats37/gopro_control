@@ -6,6 +6,7 @@ import shutil
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,6 +22,14 @@ from fastapi.responses import FileResponse
 import httpx
 
 from services.agx_core.catalog_schema import EVENT_TYPES, SESSION_STATUSES
+from services.agx_core.fusion import (
+    FrameOutOfRange,
+    FrameTimelineUnavailable,
+    FusionSettings,
+    build_frame_context,
+    build_utc_context,
+    load_frame_timeline,
+)
 from services.agx_core.media_catalog import MediaCatalog
 from services.agx_core.media_storage import (
     CAMERA_ID_PATTERN,
@@ -1123,6 +1132,287 @@ async def stream_video(video_id: str):
         stat_result=video_path.stat(),
         headers={"Content-Disposition": "inline"},
     )
+
+
+# ---------------------------------------------------------------------------
+# Fusión temporal frame <-> telemetría (GNSS / IMU / vibración / eventos).
+# ---------------------------------------------------------------------------
+
+def _as_int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _iso_from_ns(value: int | None) -> str | None:
+    if value is None:
+        return None
+    return (
+        datetime.fromtimestamp(value / 1e9, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _context_settings(
+    *,
+    gnss_max_gap_ms: int | None = None,
+    gnss_nearest_max_ms: int | None = None,
+    event_tolerance_ms: int | None = None,
+    imu_window_ms: int | None = None,
+    vibration_window_ms: int | None = None,
+) -> FusionSettings:
+    settings = FusionSettings.from_env()
+    updates = {}
+    if gnss_max_gap_ms is not None:
+        updates["gnss_max_interpolation_gap_ms"] = int(gnss_max_gap_ms)
+    if gnss_nearest_max_ms is not None:
+        updates["gnss_nearest_max_ms"] = int(gnss_nearest_max_ms)
+    if event_tolerance_ms is not None:
+        updates["event_match_tolerance_ms"] = int(event_tolerance_ms)
+    if imu_window_ms is not None:
+        updates["imu_window_ms"] = int(imu_window_ms)
+    if vibration_window_ms is not None:
+        updates["vibration_window_ms"] = int(vibration_window_ms)
+    return replace(settings, **updates) if updates else settings
+
+
+async def _video_or_404(video_id: str) -> dict:
+    row = await asyncio.to_thread(media_catalog().get_video, video_id)
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"video_id desconocido: {video_id}",
+        )
+    return row
+
+
+async def _timeline_for_video(row: dict):
+    try:
+        return await asyncio.to_thread(load_frame_timeline, row)
+    except FrameTimelineUnavailable as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _frame_out_of_range(exc: FrameOutOfRange) -> HTTPException:
+    return HTTPException(
+        status_code=416,
+        detail={
+            "error": "frame_out_of_range",
+            "frame_index": exc.frame_index,
+            "frame_count": exc.frame_count,
+            "message": str(exc),
+        },
+        headers={"Content-Range": f"frames */{exc.frame_count}"},
+    )
+
+
+async def _video_covering_utc(
+    utc_ns: int,
+    *,
+    session_id: str | None,
+    camera_id: str | None,
+) -> dict | None:
+    """Vídeo del catálogo cuyo timeline cubre ``utc_ns`` (si existe)."""
+    rows = await asyncio.to_thread(
+        media_catalog().list_videos,
+        camera_id=camera_id,
+        session_id=session_id,
+        limit=200,
+    )
+    covered = []
+    for row in rows:
+        start = _as_int(row.get("start_utc_ns"))
+        end = _as_int(row.get("end_utc_ns"))
+        if start is not None and end is not None and start <= utc_ns <= end:
+            covered.append(row)
+    if covered:
+        covered.sort(
+            key=lambda item: _as_int(item.get("start_utc_ns")) or 0,
+            reverse=True,
+        )
+        return covered[0]
+
+    # El catálogo usa creation_time (hora local mal etiquetada) como
+    # aproximación. Si no cubre, se contrasta con el timeline real (GPSU)
+    # de los candidatos más recientes, sin descargar telemetría.
+    for row in rows[:12]:
+        try:
+            timeline = await asyncio.to_thread(load_frame_timeline, row)
+        except FrameTimelineUnavailable:
+            continue
+        start, end = timeline.coverage()
+        if start is not None and end is not None and start <= utc_ns <= end:
+            return row
+    return None
+
+
+@app.get("/api/v1/videos/{video_id}/frames/{frame_index}/time")
+async def video_frame_time(video_id: str, frame_index: int):
+    """Instante UTC de un frame del timeline."""
+    row = await _video_or_404(video_id)
+    timeline = await _timeline_for_video(row)
+    try:
+        timeline.check_bounds(frame_index)
+    except FrameOutOfRange as exc:
+        raise _frame_out_of_range(exc) from exc
+    timing = timeline.frame_timing(frame_index)
+    return {
+        "ok": True,
+        "video_id": row["video_id"],
+        "camera_id": row.get("camera_id"),
+        "frame_index": frame_index,
+        "utc_ns": timing["utc_ns"],
+        "utc": _iso_from_ns(timing["utc_ns"]),
+        "time_s": timeline.time_at(frame_index),
+        "timestamp_source": timing["timestamp_source"],
+        "confidence": timing["timestamp_quality"],
+        "frame_count": timeline.frame_count,
+        "timeline_source": timeline.source,
+        "timing_model": timing["timing_model"],
+        "residual_p90_ms": timing["residual_p90_ms"],
+        "drift_ppm": timing["drift_ppm"],
+    }
+
+
+@app.get("/api/v1/videos/{video_id}/frame-at")
+async def video_frame_at(
+    video_id: str,
+    utc_ns: int = Query(..., ge=1),
+):
+    """Frame más cercano a un instante UTC absoluto."""
+    row = await _video_or_404(video_id)
+    timeline = await _timeline_for_video(row)
+    hit = timeline.frame_at_utc(utc_ns)
+    first, last = timeline.coverage()
+    if hit is None:
+        return {
+            "ok": True,
+            "video_id": row["video_id"],
+            "camera_id": row.get("camera_id"),
+            "utc_ns": utc_ns,
+            "utc": _iso_from_ns(utc_ns),
+            "frame_index": None,
+            "frame_utc_ns": None,
+            "delta_ns": None,
+            "confidence": "unavailable",
+            "timestamp_source": "unavailable",
+            "frame_count": timeline.frame_count,
+            "timeline_source": timeline.source,
+            "within_video": False,
+            "reason": "timeline_sin_utc",
+        }
+    return {
+        "ok": True,
+        "video_id": row["video_id"],
+        "camera_id": row.get("camera_id"),
+        "utc_ns": utc_ns,
+        "utc": _iso_from_ns(utc_ns),
+        "frame_index": hit["frame_index"],
+        "frame_utc_ns": hit["frame_utc_ns"],
+        "frame_utc": _iso_from_ns(hit["frame_utc_ns"]),
+        "delta_ns": hit["delta_ns"],
+        "confidence": hit["confidence"],
+        "timestamp_source": hit["timestamp_source"],
+        "frame_count": timeline.frame_count,
+        "timeline_source": timeline.source,
+        "within_video": (
+            first is not None
+            and last is not None
+            and first <= utc_ns <= last
+        ),
+    }
+
+
+@app.get("/api/v1/videos/{video_id}/frames/{frame_index}/context")
+async def video_frame_context(
+    video_id: str,
+    frame_index: int,
+    request: Request,
+    gnss_max_gap_ms: int | None = Query(default=None, ge=1, le=60000),
+    gnss_nearest_max_ms: int | None = Query(default=None, ge=1, le=60000),
+    event_tolerance_ms: int | None = Query(default=None, ge=0, le=5000),
+    imu_window_ms: int | None = Query(default=None, ge=0, le=200),
+    vibration_window_ms: int | None = Query(default=None, ge=0, le=500),
+    include_latency: bool = Query(default=True),
+):
+    """Contexto de fusión de un frame: frame + GNSS + IMU + vibración + eventos."""
+    row = await _video_or_404(video_id)
+    settings = _context_settings(
+        gnss_max_gap_ms=gnss_max_gap_ms,
+        gnss_nearest_max_ms=gnss_nearest_max_ms,
+        event_tolerance_ms=event_tolerance_ms,
+        imu_window_ms=imu_window_ms,
+        vibration_window_ms=vibration_window_ms,
+    )
+    try:
+        return await build_frame_context(
+            row,
+            frame_index,
+            store=_telemetry_store(request),
+            event_store=event_store(),
+            settings=settings,
+            include_latency=include_latency,
+        )
+    except FrameOutOfRange as exc:
+        raise _frame_out_of_range(exc) from exc
+    except FrameTimelineUnavailable as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/fusion/context")
+async def fusion_context(
+    request: Request,
+    utc_ns: int = Query(..., ge=1),
+    session_id: str | None = Query(default=None),
+    video_id: str | None = Query(default=None),
+    camera_id: str | None = Query(default=None),
+    gnss_max_gap_ms: int | None = Query(default=None, ge=1, le=60000),
+    gnss_nearest_max_ms: int | None = Query(default=None, ge=1, le=60000),
+    event_tolerance_ms: int | None = Query(default=None, ge=0, le=5000),
+    imu_window_ms: int | None = Query(default=None, ge=0, le=200),
+    vibration_window_ms: int | None = Query(default=None, ge=0, le=500),
+    include_latency: bool = Query(default=True),
+):
+    """Contexto de fusión en un instante UTC, con filtros de sesión/vídeo/cámara."""
+    if session_id is not None:
+        session_id = _validate_session_id(session_id)
+    if camera_id is not None and not CAMERA_ID_PATTERN.fullmatch(camera_id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"camera_id inválido: {camera_id}",
+        )
+
+    if video_id is not None:
+        row = await _video_or_404(video_id)
+    else:
+        row = await _video_covering_utc(
+            utc_ns,
+            session_id=session_id,
+            camera_id=camera_id,
+        )
+
+    settings = _context_settings(
+        gnss_max_gap_ms=gnss_max_gap_ms,
+        gnss_nearest_max_ms=gnss_nearest_max_ms,
+        event_tolerance_ms=event_tolerance_ms,
+        imu_window_ms=imu_window_ms,
+        vibration_window_ms=vibration_window_ms,
+    )
+    try:
+        return await build_utc_context(
+            utc_ns,
+            video_row=row,
+            store=_telemetry_store(request),
+            event_store=event_store(),
+            settings=settings,
+            session_id=session_id,
+            camera_id=camera_id,
+            include_latency=include_latency,
+        )
+    except FrameTimelineUnavailable as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
