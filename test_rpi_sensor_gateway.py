@@ -18,6 +18,7 @@ import sqlite3
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -259,13 +260,27 @@ class SqliteStoreTest(unittest.TestCase):
         store = SqliteStore(os.path.join(self.tmp.name, "short.db"), retention_seconds=1.0)
         store.open()
         try:
-            store.store(1, 2, "zed_f9r", {"a": 1}, delivered=True)
+            now = time_now_ns()
+            store.store(now, 2, "zed_f9r", {"a": 1}, delivered=True)
             # Dentro de la ventana de retención: no se borra nada.
-            self.assertEqual(store.purge_expired(now_ns=time_now_ns()), 0)
+            self.assertEqual(store.purge_expired(now_ns=now), 0)
             self.assertEqual(store.count(), 1)
             # Pasada la ventana: se borra.
-            self.assertEqual(store.purge_expired(now_ns=time_now_ns() + 5_000_000_000), 1)
+            self.assertEqual(store.purge_expired(now_ns=now + 5_000_000_000), 1)
             self.assertEqual(store.count(), 0)
+        finally:
+            store.close()
+
+    def test_purge_never_deletes_pending_samples(self):
+        store = SqliteStore(os.path.join(self.tmp.name, "pending.db"), retention_seconds=1.0)
+        store.open()
+        try:
+            now = time_now_ns()
+            store.store(now, 2, "zed_f9r", {"a": 1}, delivered=False)
+            store.store(now, 3, "zed_f9r", {"a": 2}, delivered=True)
+            self.assertEqual(store.purge_expired(now_ns=now + 5_000_000_000), 1)
+            self.assertEqual(store.count(), 1)
+            self.assertEqual(store.count(delivered=False), 1)
         finally:
             store.close()
 
@@ -391,6 +406,255 @@ class SqliteHistoryTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Retención, límite de DB y seguridad de disco
+# ---------------------------------------------------------------------------
+
+class RetentionAndDiskSafetyTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "retention.db")
+        self.store = SqliteStore(self.path, retention_seconds=3600.0)
+        self.store.open()
+        self.now = time_now_ns()
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _seed(self, count, delivered, utc_ns, payload_size=0):
+        payload = {"pad": "x" * payload_size}
+        ids = []
+        for index in range(count):
+            ids.append(
+                self.store.store(
+                    utc_ns + index,
+                    utc_ns + index,
+                    "zed_f9r",
+                    dict(payload, index=index),
+                    delivered=delivered,
+                )
+            )
+        return ids
+
+    def _disk(self, free_percent):
+        total = 100
+        free = free_percent
+        return {
+            "disk_total_bytes": total,
+            "disk_used_bytes": total - free,
+            "disk_free_bytes": free,
+            "disk_free_percent": free_percent,
+        }
+
+    def test_age_cleanup_deletes_only_old_delivered(self):
+        old = self.now - 7200 * 1_000_000_000
+        recent = self.now - 10 * 1_000_000_000
+        self._seed(3, True, old)
+        self._seed(2, False, old)
+        self._seed(2, True, recent)
+
+        result = self.store.run_cleanup(now_ns=self.now)
+
+        self.assertEqual(result["deleted_by_age"], 3)
+        self.assertEqual(result["pending_deleted"], 0)
+        self.assertEqual(self.store.count(delivered=False), 2)
+        self.assertEqual(self.store.count(delivered=True), 2)
+        self.assertEqual(self.store.count(), 4)
+
+    def test_batch_cleanup_uses_small_transactions(self):
+        self.store.batch_size = 4
+        self.store.retention_seconds = 1.0
+        old = self.now - 7200 * 1_000_000_000
+        self._seed(10, True, old)
+
+        result = self.store.run_cleanup(now_ns=self.now)
+
+        self.assertEqual(result["deleted_by_age"], 10)
+        self.assertGreaterEqual(result["batches"], 3)
+        self.assertEqual(self.store.count(), 0)
+
+    def test_size_cleanup_deletes_oldest_delivered_but_not_pending(self):
+        self.store.retention_seconds = 0.0
+        self.store.max_db_mb = 0.01
+        self._seed(10, True, self.now - 1000, payload_size=4000)
+        self._seed(5, False, self.now - 1000, payload_size=4000)
+
+        result = self.store.run_cleanup(now_ns=self.now)
+
+        self.assertGreater(result["deleted_by_size"], 0)
+        self.assertEqual(result["pending_deleted"], 0)
+        self.assertEqual(self.store.count(delivered=False), 5)
+        self.assertEqual(self.store.count(delivered=True), 0)
+        self.assertEqual(result["storage_state"], "critical")
+        self.assertTrue(result["disk_full_risk"])
+
+    def test_storage_state_degraded_and_critical_by_disk(self):
+        self.store.retention_seconds = 0.0
+        self._seed(3, True, self.now)
+
+        self.store._disk_snapshot = lambda: self._disk(15.0)
+        status = self.store.storage_status()
+        self.assertEqual(status["storage_state"], "degraded")
+        self.assertTrue(status["disk_full_risk"])
+        self.assertEqual(status["disk_free_percent"], 15.0)
+
+        self.store._disk_snapshot = lambda: self._disk(5.0)
+        status = self.store.storage_status()
+        self.assertEqual(status["storage_state"], "critical")
+        self.assertTrue(status["disk_full_risk"])
+
+    def test_disk_pressure_cleanup_never_touches_pending(self):
+        self.store.retention_seconds = 0.0
+        self.store.batch_size = 2
+        self._seed(6, True, self.now)
+        self._seed(3, False, self.now)
+        self.store._disk_snapshot = lambda: self._disk(5.0)
+
+        result = self.store.run_cleanup(now_ns=self.now)
+
+        self.assertGreater(result["deleted_by_disk"], 0)
+        self.assertEqual(result["pending_deleted"], 0)
+        self.assertEqual(self.store.count(delivered=False), 3)
+        self.assertEqual(result["storage_state"], "critical")
+        self.assertTrue(result["disk_full_risk"])
+
+    def test_no_delivered_under_disk_pressure_is_critical(self):
+        self.store.retention_seconds = 0.0
+        self._seed(3, False, self.now)
+        self.store._disk_snapshot = lambda: self._disk(5.0)
+
+        result = self.store.run_cleanup(now_ns=self.now)
+
+        self.assertEqual(result["deleted_rows"], 0)
+        self.assertEqual(result["storage_state"], "critical")
+        self.assertTrue(result["disk_full_risk"])
+        self.assertEqual(self.store.count(delivered=False), 3)
+
+    def test_wal_checkpoint_truncates_after_significant_cleanup(self):
+        self.store.retention_seconds = 1.0
+        self.store.batch_size = 50
+        old = self.now - 7200 * 1_000_000_000
+        self._seed(100, True, old, payload_size=2000)
+
+        result = self.store.run_cleanup(now_ns=self.now)
+
+        self.assertEqual(result["deleted_by_age"], 100)
+        self.assertIsNotNone(result["checkpoint"])
+        self.assertIn("truncate", result["checkpoint"])
+        self.assertEqual(result["checkpoint"]["truncate"]["busy"], 0)
+        self.assertLessEqual(os.path.getsize(self.path + "-wal"), 4096)
+
+    def test_cleanup_exception_resets_active_and_keeps_store_usable(self):
+        self.store.retention_seconds = 0.0
+        self.store.max_db_mb = 0.0001
+        self._seed(1, True, self.now)
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("cleanup boom")
+
+        self.store._delete_delivered_batch = boom
+        result = self.store.run_cleanup(now_ns=self.now)
+
+        self.assertIn("cleanup boom", result["error"])
+        self.assertFalse(self.store.cleanup_active)
+        self.assertIsNotNone(self.store.cleanup_last_error)
+
+        del self.store._delete_delivered_batch
+        new_id = self.store.store(self.now, self.now, "zed_f9r", {"ok": 1})
+        self.assertGreater(new_id, 0)
+
+    def test_cleanup_skips_when_already_active(self):
+        self.store.cleanup_active = True
+        try:
+            result = self.store.run_cleanup(now_ns=self.now)
+        finally:
+            self.store.cleanup_active = False
+        self.assertTrue(result["skipped"])
+        self.assertEqual(result["deleted_rows"], 0)
+
+    def test_storage_status_exposes_all_safety_fields(self):
+        self._seed(2, True, self.now)
+
+        status = self.store.storage_status()
+
+        for key in (
+            "storage_state",
+            "disk_full_risk",
+            "db_size_bytes",
+            "wal_size_bytes",
+            "sqlite_page_count",
+            "sqlite_freelist_count",
+            "disk_total_bytes",
+            "disk_free_bytes",
+            "disk_free_percent",
+            "retention_seconds",
+            "max_db_mb",
+            "min_free_disk_percent",
+            "critical_free_disk_percent",
+            "total_records",
+            "delivered_records",
+            "pending_records",
+            "cleanup_last_run",
+            "cleanup_last_deleted_rows",
+            "cleanup_total_deleted_rows",
+            "cleanup_active",
+        ):
+            self.assertIn(key, status)
+        self.assertIn(status["storage_state"], ("ok", "degraded", "critical"))
+        self.assertEqual(status["max_db_mb"], 2048.0)
+        self.assertEqual(status["min_free_disk_percent"], 20.0)
+        self.assertEqual(status["critical_free_disk_percent"], 10.0)
+        self.assertFalse(status["cleanup_active"])
+
+    def test_store_writes_progress_during_cleanup(self):
+        self.store.retention_seconds = 1.0
+        self.store.batch_size = 1
+        old = self.now - 7200 * 1_000_000_000
+        self._seed(50, True, old)
+
+        errors = []
+
+        def writer():
+            for index in range(50):
+                try:
+                    self.store.store(
+                        self.now,
+                        self.now,
+                        "zed_f9r",
+                        {"live": index},
+                        delivered=False,
+                    )
+                except Exception as exc:  # pragma: no cover - fallo inesperado
+                    errors.append(exc)
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        try:
+            result = self.store.run_cleanup(now_ns=self.now)
+        finally:
+            thread.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(result["deleted_by_age"], 50)
+        self.assertEqual(self.store.count(delivered=False), 50)
+
+    def test_replay_coexists_with_cleanup(self):
+        self.store.retention_seconds = 1.0
+        old = self.now - 7200 * 1_000_000_000
+        self._seed(2, True, old)
+        pending_ids = self._seed(2, False, old)
+
+        self.store.run_cleanup(now_ns=self.now)
+
+        pending = self.store.pending()
+        self.assertEqual([record.id for record in pending], pending_ids)
+        self.store.mark_delivered([record.id for record in pending])
+        self.assertEqual(self.store.count(delivered=False), 0)
+        self.assertEqual(self.store.count(delivered=True), 2)
+
+
+# ---------------------------------------------------------------------------
 # Contrato determinista y endpoints HTTP/WS
 # ---------------------------------------------------------------------------
 
@@ -510,6 +774,61 @@ class ApiEndpointsTest(unittest.TestCase):
         ):
             self.assertIn(key, body)
         self.assertTrue(body["wal"])
+
+    def test_health_exposes_storage_safety_fields(self):
+        body = self.client.get("/health").json()
+        for key in (
+            "storage_state",
+            "disk_free_percent",
+            "disk_full_risk",
+            "cleanup_active",
+            "pending_records",
+        ):
+            self.assertIn(key, body)
+        self.assertEqual(body["storage_state"], "ok")
+        self.assertFalse(body["cleanup_active"])
+        self.assertFalse(body["disk_full_risk"])
+        self.assertTrue(body["ok"])
+
+    def test_health_stays_ok_while_cleanup_is_active(self):
+        self.gateway.store.cleanup_active = True
+        try:
+            body = self.client.get("/health").json()
+        finally:
+            self.gateway.store.cleanup_active = False
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["storage_state"], "ok")
+        self.assertTrue(body["cleanup_active"])
+
+    def test_health_reports_critical_disk(self):
+        self.gateway.store._disk_snapshot = lambda: {
+            "disk_total_bytes": 100,
+            "disk_used_bytes": 95,
+            "disk_free_bytes": 5,
+            "disk_free_percent": 5.0,
+        }
+        body = self.client.get("/health").json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["storage_state"], "critical")
+        self.assertTrue(body["disk_full_risk"])
+
+    def test_storage_status_exposes_safety_fields_over_http(self):
+        body = self.client.get("/storage/status").json()
+        for key in (
+            "storage_state",
+            "disk_full_risk",
+            "sqlite_page_count",
+            "sqlite_freelist_count",
+            "disk_free_percent",
+            "max_db_mb",
+            "min_free_disk_percent",
+            "critical_free_disk_percent",
+            "cleanup_last_run",
+            "cleanup_last_deleted_rows",
+            "cleanup_total_deleted_rows",
+            "cleanup_active",
+        ):
+            self.assertIn(key, body)
 
     def test_latest_returns_503_without_samples(self):
         response = self.client.get("/telemetry/latest")
@@ -1400,6 +1719,11 @@ class GatewayConfigDefaultsTest(unittest.TestCase):
                            "NEO_M8P_PORT",
                            "RPI_TELEMETRY_RETENTION_SECONDS",
                            "RETENTION_SECONDS",
+                           "RPI_TELEMETRY_MAX_DB_MB",
+                           "RPI_MIN_FREE_DISK_PERCENT",
+                           "RPI_CRITICAL_FREE_DISK_PERCENT",
+                           "RPI_RETENTION_CHECK_INTERVAL_SECONDS",
+                           "RPI_RETENTION_BATCH_SIZE",
                        )}
 
     def tearDown(self):
@@ -1421,6 +1745,42 @@ class GatewayConfigDefaultsTest(unittest.TestCase):
     def test_legacy_retention_name_still_works(self):
         os.environ["RETENTION_SECONDS"] = "1800"
         self.assertEqual(load_config().retention_seconds, 1800.0)
+
+    def test_disk_safety_defaults(self):
+        config = load_config()
+        self.assertEqual(config.max_db_mb, 2048.0)
+        self.assertEqual(config.min_free_disk_percent, 20.0)
+        self.assertEqual(config.critical_free_disk_percent, 10.0)
+        self.assertEqual(config.retention_check_interval_seconds, 60.0)
+        self.assertEqual(config.retention_batch_size, 2000)
+
+    def test_disk_safety_env_overrides(self):
+        os.environ["RPI_TELEMETRY_MAX_DB_MB"] = "512"
+        os.environ["RPI_MIN_FREE_DISK_PERCENT"] = "25"
+        os.environ["RPI_CRITICAL_FREE_DISK_PERCENT"] = "12"
+        os.environ["RPI_RETENTION_CHECK_INTERVAL_SECONDS"] = "30"
+        os.environ["RPI_RETENTION_BATCH_SIZE"] = "500"
+
+        config = load_config()
+        self.assertEqual(config.max_db_mb, 512.0)
+        self.assertEqual(config.min_free_disk_percent, 25.0)
+        self.assertEqual(config.critical_free_disk_percent, 12.0)
+        self.assertEqual(config.retention_check_interval_seconds, 30.0)
+        self.assertEqual(config.retention_batch_size, 500)
+
+    def test_critical_free_percent_never_exceeds_minimum(self):
+        os.environ["RPI_MIN_FREE_DISK_PERCENT"] = "8"
+        os.environ["RPI_CRITICAL_FREE_DISK_PERCENT"] = "15"
+        config = load_config()
+        self.assertEqual(config.min_free_disk_percent, 8.0)
+        self.assertEqual(config.critical_free_disk_percent, 8.0)
+
+    def test_invalid_percentages_fall_back_to_defaults(self):
+        os.environ["RPI_MIN_FREE_DISK_PERCENT"] = "150"
+        os.environ["RPI_CRITICAL_FREE_DISK_PERCENT"] = "-5"
+        config = load_config()
+        self.assertEqual(config.min_free_disk_percent, 20.0)
+        self.assertEqual(config.critical_free_disk_percent, 10.0)
 
     def test_neo_candidates_include_both_uarts_and_their_aliases(self):
         from services.rpi_sensor_gateway.config import NEO_M8P_CANDIDATE_PORTS
@@ -1467,6 +1827,19 @@ class SystemdUnitTest(unittest.TestCase):
         self.assertIn("--host 0.0.0.0", content)
         self.assertIn("--port 9000", content)
         self.assertIn("WantedBy=multi-user.target", content)
+
+    def test_the_unit_carries_the_retention_and_disk_safety_env(self):
+        with open(self._unit_path()) as handle:
+            content = handle.read()
+        for line in (
+            "Environment=RPI_TELEMETRY_RETENTION_SECONDS=43200",
+            "Environment=RPI_TELEMETRY_MAX_DB_MB=2048",
+            "Environment=RPI_MIN_FREE_DISK_PERCENT=20",
+            "Environment=RPI_CRITICAL_FREE_DISK_PERCENT=10",
+            "Environment=RPI_RETENTION_CHECK_INTERVAL_SECONDS=60",
+            "Environment=RPI_RETENTION_BATCH_SIZE=2000",
+        ):
+            self.assertIn(line, content)
 
 
 if __name__ == "__main__":

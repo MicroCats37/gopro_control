@@ -14,6 +14,11 @@ Environment=PYTHONPATH=/home/pi/rpi_sensor_gateway
 Environment=PYTHONUNBUFFERED=1
 Environment=SQLITE_PATH=/home/pi/rpi_sensor_gateway/data/telemetry.db
 Environment=RPI_TELEMETRY_RETENTION_SECONDS=43200
+Environment=RPI_TELEMETRY_MAX_DB_MB=2048
+Environment=RPI_MIN_FREE_DISK_PERCENT=20
+Environment=RPI_CRITICAL_FREE_DISK_PERCENT=10
+Environment=RPI_RETENTION_CHECK_INTERVAL_SECONDS=60
+Environment=RPI_RETENTION_BATCH_SIZE=2000
 # En esta Raspberry el overlay uart1 esta en GPIO 32/33, asi que el PL011
 # queda en GPIO 14/15 como /dev/ttyAMA0. La identificacion real se valida
 # en caliente con UBX-MON-VER (MOD=ZED-F9R), no por el nombre del puerto.

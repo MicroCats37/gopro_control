@@ -33,7 +33,24 @@ Variables disponibles
 ``RPI_TELEMETRY_RETENTION_SECONDS`` / ``RETENTION_SECONDS``
     Retención de la tabla ``sensor_samples``. La variable con prefijo
     ``RPI_TELEMETRY_`` tiene prioridad; ``RETENTION_SECONDS`` se mantiene por
-    compatibilidad. ``0`` desactiva el borrado.
+    compatibilidad. ``0`` desactiva el borrado por edad.
+
+``RPI_TELEMETRY_MAX_DB_MB``
+    Límite de tamaño efectivo de SQLite (páginas vivas + WAL). Al superarlo se
+    borran las muestras entregadas más antiguas por lotes. ``0`` desactiva el
+    límite.
+
+``RPI_MIN_FREE_DISK_PERCENT`` / ``RPI_CRITICAL_FREE_DISK_PERCENT``
+    Umbrales de espacio libre del sistema de ficheros. Por debajo del mínimo el
+    estado es ``degraded`` y se acelera la limpieza; por debajo del crítico es
+    ``critical``.
+
+``RPI_RETENTION_CHECK_INTERVAL_SECONDS``
+    Cadencia del worker de retención. Se ejecuta fuera del lazo de adquisición.
+
+``RPI_RETENTION_BATCH_SIZE``
+    Filas por lote en cada ``DELETE``. Mantiene las transacciones cortas para
+    no bloquear la adquisición.
 """
 
 from __future__ import annotations
@@ -109,6 +126,14 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def _percent(value: float, default: float) -> float:
+    """Normaliza un porcentaje al rango ``0..100``."""
+
+    if value < 0.0 or value > 100.0:
+        return default
+    return value
+
+
 @dataclass(frozen=True)
 class ZedF9RConfig:
     """UART del ZED-F9R (SparkFun, u-blox ZED-F9R)."""
@@ -159,6 +184,16 @@ class GatewayConfig:
     sample_rate_hz: float = 10.0
     sqlite_path: str = ""
     retention_seconds: float = 43200.0
+    #: Límite de tamaño efectivo de SQLite (páginas vivas + WAL). 0 lo desactiva.
+    max_db_mb: float = 2048.0
+    #: Espacio libre mínimo del filesystem; por debajo se acelera la limpieza.
+    min_free_disk_percent: float = 20.0
+    #: Espacio libre crítico; por debajo el estado es ``critical``.
+    critical_free_disk_percent: float = 10.0
+    #: Cadencia del worker de retención (fuera del lazo de adquisición).
+    retention_check_interval_seconds: float = 60.0
+    #: Filas por lote de borrado.
+    retention_batch_size: int = 2000
     #: Máximo de muestras pendientes que se reenvían al conectar un consumidor.
     replay_limit: int = 500
     zed: ZedF9RConfig = field(default_factory=ZedF9RConfig)
@@ -181,12 +216,29 @@ def load_config() -> GatewayConfig:
     if retention < 0:
         retention = _env_float("RETENTION_SECONDS", 43200.0)
 
+    max_db_mb = _env_float("RPI_TELEMETRY_MAX_DB_MB", 2048.0)
+    if max_db_mb < 0:
+        max_db_mb = 0.0
+    min_free = _percent(_env_float("RPI_MIN_FREE_DISK_PERCENT", 20.0), 20.0)
+    critical_free = _percent(
+        _env_float("RPI_CRITICAL_FREE_DISK_PERCENT", 10.0), 10.0
+    )
+    # El umbral crítico nunca puede quedar por encima del mínimo.
+    critical_free = min(critical_free, min_free)
+
     return GatewayConfig(
         host=_env_str("RPI_GATEWAY_HOST", "0.0.0.0"),
         port=_env_int("RPI_GATEWAY_PORT", 9000),
         sample_rate_hz=_env_float("SAMPLE_RATE_HZ", 10.0),
         sqlite_path=_env_str("SQLITE_PATH", default_sqlite),
         retention_seconds=retention,
+        max_db_mb=max_db_mb,
+        min_free_disk_percent=min_free,
+        critical_free_disk_percent=critical_free,
+        retention_check_interval_seconds=max(
+            1.0, _env_float("RPI_RETENTION_CHECK_INTERVAL_SECONDS", 60.0)
+        ),
+        retention_batch_size=max(1, _env_int("RPI_RETENTION_BATCH_SIZE", 2000)),
         replay_limit=max(1, _env_int("REPLAY_LIMIT", 500)),
         zed=ZedF9RConfig(
             port=_env_str("ZED_F9R_PORT", "/dev/ttyAMA0"),

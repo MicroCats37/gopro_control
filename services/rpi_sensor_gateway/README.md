@@ -112,11 +112,45 @@ dice con claridad en lugar de inventar un NEO-M8P.
   el backlog completo y después sigue con el flujo vivo (`delivery_mode=live`).
   Una sola conexión vacía un backlog mayor que un lote sin reconexiones
   manuales.
-* **No se borra nada al entregar**: el borrado solo ocurre por retención
-  (`RETENTION_SECONDS`, `0` desactiva el borrado).
+* **No se borra nada al entregar**: el borrado solo ocurre por retención.
 * `GET /telemetry/history` consulta por rango UTC y fuente con `LIMIT` en SQL
   (no carga la tabla entera) y devuelve `{count, items}` en orden `utc_ns`.
 * `GET /storage/pending` es solo lectura: no cambia `delivered`.
+
+## Retención y seguridad de disco
+
+La retención se ejecuta en un **worker periódico** (`RPI_RETENTION_CHECK_INTERVAL_SECONDS`,
+60 s por defecto), fuera del lazo de adquisición. Cada `DELETE` va en lotes de
+`RPI_RETENTION_BATCH_SIZE` filas y hace `commit` por lote, de modo que los
+`INSERT` del lazo de muestreo se intercalan entre lotes.
+
+Reglas:
+
+* **Nunca** se borra una muestra con `delivered = 0`. Las pendientes son
+  intocables aunque superen la ventana de retención: si no caben, el estado
+  pasa a `critical` y se reporta, pero no se pierden.
+* Por edad: `delivered = 1 AND utc_ns < now - RPI_TELEMETRY_RETENTION_SECONDS`.
+* Por tamaño: si el tamaño efectivo (páginas vivas + WAL) supera
+  `RPI_TELEMETRY_MAX_DB_MB`, se borran las entregadas más antiguas hasta dejar
+  un margen del 90 %. Un `DELETE` **no** reduce el `.db` de inmediato: las
+  páginas quedan en `freelist` y se reutilizan. Por eso el estado distingue
+  `db_size_bytes`, `wal_size_bytes`, `sqlite_logical_bytes`,
+  `sqlite_freelist_count` y `sqlite_effective_bytes`.
+* Por disco: con `statvfs`, por debajo de `RPI_MIN_FREE_DISK_PERCENT` el estado
+  es `degraded` y se acelera el borrado de entregadas; por debajo de
+  `RPI_CRITICAL_FREE_DISK_PERCENT` es `critical`.
+* WAL: se mantiene activo. Tras una limpieza significativa se hace
+  `wal_checkpoint(PASSIVE)` y `TRUNCATE` cuando es seguro; un WAL anormalmente
+  grande también se trunca. No se hace `VACUUM` en cada ciclo.
+
+`GET /storage/status` expone `storage_state`, `disk_full_risk`,
+`db_size_bytes`, `wal_size_bytes`, `sqlite_page_count`,
+`sqlite_freelist_count`, `disk_free_percent`, los umbrales, los contadores
+`total/delivered/pending_records` y el estado del worker
+(`cleanup_active`, `cleanup_last_run`, `cleanup_last_deleted_rows`,
+`cleanup_total_deleted_rows`). `GET /health` repite los campos de seguridad y
+solo pasa a `ok=false` con `storage_state=critical`; una limpieza normal no lo
+vuelve unhealthy.
 
 ## Uarts y alias del device tree
 
@@ -214,8 +248,13 @@ servicio elige siempre el ODR más lento que cubre `ICM20948_READ_RATE_HZ`
 | `ICM20948_WINDOW_S` | `2.0` | ventana de estadísticas de vibración |
 | `SQLITE_PATH` | `<base>/data/telemetry.db` | fichero SQLite |
 | `SAMPLE_RATE_HZ` | `10` | cadencia de publicación |
-| `RPI_TELEMETRY_RETENTION_SECONDS` | `43200` | retención de la tabla (`0` = sin borrado); tiene prioridad sobre `RETENTION_SECONDS` |
+| `RPI_TELEMETRY_RETENTION_SECONDS` | `43200` | retención por edad (`0` = sin borrado); tiene prioridad sobre `RETENTION_SECONDS` |
 | `RETENTION_SECONDS` | `43200` | nombre legado de la retención |
+| `RPI_TELEMETRY_MAX_DB_MB` | `2048` | límite de tamaño efectivo de SQLite (`0` = sin límite) |
+| `RPI_MIN_FREE_DISK_PERCENT` | `20` | mínimo de espacio libre; por debajo, `degraded` y limpieza acelerada |
+| `RPI_CRITICAL_FREE_DISK_PERCENT` | `10` | umbral crítico de espacio libre |
+| `RPI_RETENTION_CHECK_INTERVAL_SECONDS` | `60` | cadencia del worker de retención |
+| `RPI_RETENTION_BATCH_SIZE` | `2000` | filas por lote de borrado |
 | `REPLAY_LIMIT` | `500` | tamaño de cada lote de replay |
 
 El GNSS de respaldo se busca entre `/dev/ttyAMA0`, `/dev/serial0`,

@@ -81,7 +81,14 @@ class SensorGateway:
 
     def __init__(self, config: GatewayConfig) -> None:
         self.config = config
-        self.store = SqliteStore(config.sqlite_path, config.retention_seconds)
+        self.store = SqliteStore(
+            config.sqlite_path,
+            config.retention_seconds,
+            max_db_mb=config.max_db_mb,
+            min_free_disk_percent=config.min_free_disk_percent,
+            critical_free_disk_percent=config.critical_free_disk_percent,
+            batch_size=config.retention_batch_size,
+        )
         self.clock = ClockSyncMonitor()
 
         self.zed = ZedF9RSensor(
@@ -113,6 +120,7 @@ class SensorGateway:
         #: Contador monótono para el ``sample_id`` determinista del proceso.
         self._sequence = itertools.count(1)
         self._task: Optional[asyncio.Task] = None
+        self._cleanup_task: Optional[asyncio.Task] = None
         self._stopping = False
 
         self.started_at = time.time()
@@ -135,21 +143,26 @@ class SensorGateway:
         self.neo_m8p.start()
         self.icm20948.start()
         self._task = asyncio.create_task(self._sampling_loop())
+        self._cleanup_task = asyncio.create_task(self._cleanup_loop())
         LOGGER.info(
-            "gateway iniciado: zed=%s@%s sqlite=%s",
+            "gateway iniciado: zed=%s@%s sqlite=%s retencion=%ss max_db=%sMB lote=%s",
             self.config.zed.port,
             self.config.zed.baud,
             self.config.sqlite_path,
+            self.config.retention_seconds,
+            self.config.max_db_mb,
+            self.config.retention_batch_size,
         )
 
     async def stop(self) -> None:
         self._stopping = True
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except (asyncio.CancelledError, Exception):
-                pass
+        for task in (self._task, self._cleanup_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
         self.zed.stop()
         self.neo_m8p.stop()
         self.icm20948.stop()
@@ -264,8 +277,9 @@ class SensorGateway:
         return payload
 
     async def _sampling_loop(self) -> None:
+        """Adquisición y publicación. Nunca ejecuta la limpieza aquí."""
+
         period = 1.0 / self.config.sample_rate_hz if self.config.sample_rate_hz > 0 else 0.1
-        last_purge = time.monotonic()
 
         while not self._stopping:
             started = time.monotonic()
@@ -276,15 +290,40 @@ class SensorGateway:
                 LOGGER.exception("fallo en el lazo de muestreo")
                 self.store_errors += 1
 
-            if time.monotonic() - last_purge > 60.0:
-                last_purge = time.monotonic()
-                try:
-                    self.store.purge_expired()
-                except Exception:
-                    LOGGER.exception("fallo al purgar muestras antiguas")
-
             elapsed = time.monotonic() - started
             await asyncio.sleep(max(0.0, period - elapsed))
+
+    async def _cleanup_loop(self) -> None:
+        """Worker periódico de retención, fuera del hot path de adquisición.
+
+        ``run_cleanup`` se ejecuta en un hilo aparte y suelta el cerrojo de
+        SQLite entre lotes, de modo que los ``INSERT`` del lazo de muestreo
+        pueden intercalarse. Un error de limpieza se registra y el worker
+        continúa; nunca detiene la adquisición.
+        """
+
+        interval = max(1.0, float(self.config.retention_check_interval_seconds))
+        while not self._stopping:
+            try:
+                result = await asyncio.to_thread(self.store.run_cleanup)
+                if result.get("error"):
+                    LOGGER.error("retención: %s", result["error"])
+                elif result.get("deleted_rows"):
+                    LOGGER.info(
+                        "retención: %s filas borradas (edad=%s tamaño=%s disco=%s), "
+                        "estado=%s disco_libre=%s%%",
+                        result["deleted_rows"],
+                        result["deleted_by_age"],
+                        result["deleted_by_size"],
+                        result["deleted_by_disk"],
+                        result["storage_state"],
+                        result["disk_free_percent"],
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                LOGGER.exception("fallo en el worker de retención")
+            await asyncio.sleep(interval)
 
     async def _publish(self, sample: Dict[str, Any]) -> None:
         """Guarda la muestra y la reparte a los consumidores WS.
@@ -419,8 +458,19 @@ class SensorGateway:
     # ------------------------------------------------------------------
 
     def health(self) -> Dict[str, Any]:
+        store = self.store.stats()
+        storage_state = store["storage_state"]
+        # Una limpieza normal (cleanup_active=true) no vuelve unhealthy al
+        # servicio; solo el estado crítico de almacenamiento lo hace.
+        healthy = storage_state != "critical"
         return {
-            "ok": True,
+            "ok": healthy,
+            "status": storage_state,
+            "storage_state": storage_state,
+            "disk_free_percent": store["disk_free_percent"],
+            "disk_full_risk": store["disk_full_risk"],
+            "cleanup_active": store["cleanup_active"],
+            "pending_records": store["pending"],
             "service": "rpi-sensor-gateway",
             "version": "0.1.0",
             "uptime_s": round(time.time() - self.started_at, 3),
@@ -437,7 +487,7 @@ class SensorGateway:
                 "neo_m8p": self.neo_m8p.status(),
                 "icm20948": self.icm20948.status(),
             },
-            "store": self.store.stats(),
+            "store": store,
         }
 
 
