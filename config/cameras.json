@@ -17,13 +17,13 @@
     "enabled": true,
     "model": "HERO10 Black",
     "driver": "open_gopro",
-    "serial": "035100",
-    "full_serial": "C3461325035100",
+    "serial": "696672",
+    "full_serial": "C3461324696672",
     "firmware": "01.62",
     "role": "stream_record",
     "stream": {
       "udp_port": 8554,
-      "local_ip": "172.21.100.52",
+      "local_ip": "172.26.172.52",
       "mediamtx_path": "gopro_cam2"
     }
   },
