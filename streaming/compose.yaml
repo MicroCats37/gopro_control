@@ -46,3 +46,4 @@ services:
       # Archivo de configuración de MediaMTX.
       # ":ro" = read only.
       - ./mediamtx.yml:/mediamtx.yml:ro
+      - /home/jetson/gopro_media/streams:/recordings

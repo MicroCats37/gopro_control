@@ -40,6 +40,16 @@ webrtcLocalTCPAddress: :8189
 webrtcAdditionalHosts:
   - 192.168.18.17
 
+# Grabacion continua del stream publicado, independiente de la grabacion nativa de la GoPro.
+# Los segmentos se conservan indefinidamente bajo el almacenamiento central de la AGX.
+pathDefaults:
+  record: yes
+  recordPath: /recordings/%path/%Y-%m-%d_%H-%M-%S-%f
+  recordFormat: fmp4
+  recordPartDuration: 1s
+  recordSegmentDuration: 1h
+  recordDeleteAfter: 0s
+
 # La NX publica por RTSP hacia estos paths. Cada cámara conserva un path
 # independiente para que AGX pueda seleccionar frontend/IA por camera_id.
 paths:
