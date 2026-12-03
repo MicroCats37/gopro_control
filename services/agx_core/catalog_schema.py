@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS videos (
     height INTEGER,
     fps REAL,
     codec TEXT,
+    source TEXT NOT NULL DEFAULT 'gopro_native',
     telemetry_processed INTEGER NOT NULL DEFAULT 0,
     session_id TEXT,
     created_at TEXT NOT NULL,
@@ -125,6 +126,12 @@ def initialize_catalog(connection: sqlite3.Connection) -> None:
 
     connection.executescript(SCHEMA)
     _ensure_column(connection, "videos", "session_id", "TEXT")
+    _ensure_column(
+        connection,
+        "videos",
+        "source",
+        "TEXT NOT NULL DEFAULT 'gopro_native'",
+    )
     connection.execute(
         """
         CREATE INDEX IF NOT EXISTS idx_videos_session

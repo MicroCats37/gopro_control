@@ -5,14 +5,17 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 
 import services.agx_core.app as app_module
 from services.agx_core.media_catalog import MediaCatalog, video_id_for_sha
+from services.agx_core.media_indexer import STREAM_SOURCE, StreamArchiveIndexer
 from services.agx_core.media_recovery import recover_media
 from services.agx_core.media_storage import catalog_path, resolve_media_path
 
@@ -110,6 +113,114 @@ class MediaCatalogTests(unittest.TestCase):
         self.assertIsNotNone(stored)
         self.assertEqual(stored["sha256"], "c" * 64)
         self.assertEqual(stored["size_bytes"], 200)
+
+    def test_source_defaults_to_native_and_is_updated(self):
+        native = self.catalog.upsert_video(
+            camera_id="cam1",
+            filename="GX010001.MP4",
+            relative_path="cam1/GX010001.MP4",
+            size_bytes=1,
+            sha256="d" * 64,
+        )
+        stream = self.catalog.upsert_video(
+            camera_id="cam1",
+            filename="2026-12-03_17-48-10-301056.mp4",
+            relative_path="cam1/stream/2026-12-03_17-48-10-301056.mp4",
+            size_bytes=2,
+            sha256="e" * 64,
+            source=STREAM_SOURCE,
+        )
+
+        self.assertEqual(native["video"]["source"], "gopro_native")
+        self.assertEqual(stream["video"]["source"], STREAM_SOURCE)
+
+    def test_source_migration_keeps_native_rows(self):
+        legacy_path = Path(self.root) / "legacy.db"
+        connection = sqlite3.connect(legacy_path)
+        connection.execute(
+            """
+            CREATE TABLE videos (
+                video_id TEXT PRIMARY KEY,
+                camera_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                relative_path TEXT NOT NULL UNIQUE,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                sha256 TEXT NOT NULL,
+                start_utc_ns INTEGER,
+                end_utc_ns INTEGER,
+                duration_s REAL,
+                width INTEGER,
+                height INTEGER,
+                fps REAL,
+                codec TEXT,
+                telemetry_processed INTEGER NOT NULL DEFAULT 0,
+                session_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO videos (
+                video_id, camera_id, filename, relative_path, size_bytes,
+                sha256, telemetry_processed, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+            """,
+            (
+                "legacy-video-id",
+                "cam1",
+                "GX010001.MP4",
+                "cam1/GX010001.MP4",
+                10,
+                "2" * 64,
+                "2026-01-01T00:00:00.000000Z",
+                "2026-01-01T00:00:00.000000Z",
+            ),
+        )
+        connection.commit()
+        connection.close()
+
+        legacy_catalog = MediaCatalog(legacy_path)
+        legacy_catalog.upsert_video(
+            camera_id="cam2",
+            filename="GX010002.MP4",
+            relative_path="cam2/GX010002.MP4",
+            size_bytes=20,
+            sha256="3" * 64,
+        )
+
+        legacy = legacy_catalog.get_video("legacy-video-id")
+        self.assertIsNotNone(legacy)
+        self.assertEqual(legacy["source"], "gopro_native")
+        self.assertEqual(legacy["relative_path"], "cam1/GX010001.MP4")
+        self.assertEqual(legacy["size_bytes"], 10)
+        self.assertEqual(legacy_catalog.count(), 2)
+
+    def test_prune_missing_stream_paths_keeps_native_rows(self):
+        self.catalog.upsert_video(
+            camera_id="cam1",
+            filename="GX010001.MP4",
+            relative_path="cam1/GX010001.MP4",
+            size_bytes=1,
+            sha256="f" * 64,
+        )
+        self.catalog.upsert_video(
+            camera_id="cam1",
+            filename="segment.mp4",
+            relative_path="cam1/stream/segment.mp4",
+            size_bytes=1,
+            sha256="1" * 64,
+            source=STREAM_SOURCE,
+        )
+
+        pruned = self.catalog.prune_missing_paths(
+            source=STREAM_SOURCE,
+            existing_relative_paths=set(),
+        )
+
+        self.assertEqual(pruned, 1)
+        self.assertEqual(self.catalog.count(), 1)
 
     def test_list_filters_and_orders_by_time(self):
         for camera_id, name, start in (
@@ -286,7 +397,12 @@ class VideoApiTests(unittest.TestCase):
         link_dir = self.root / "cam1"
         link_dir.mkdir(parents=True, exist_ok=True)
         link = link_dir / "link.MP4"
-        os.symlink(outside.name, link)
+        try:
+            os.symlink(outside.name, link)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows symlink privilege is unavailable")
+            raise
 
         self.catalog.upsert_video(
             camera_id="cam1",
@@ -320,6 +436,25 @@ class VideoApiTests(unittest.TestCase):
         self.assertEqual(recovery_catalog.count(), 2)
         self.assertTrue(dated.is_file())
         self.assertTrue(flat.is_file())
+
+    def test_recovery_does_not_register_stream_segments(self):
+        segment = self.root / "cam1" / "stream" / "2026-12-03_17-48-10-301056.mp4"
+        native = self.root / "cam1" / "GX010001.MP4"
+        segment.parent.mkdir(parents=True)
+        segment.write_bytes(b"mediamtx-segment")
+        native.write_bytes(b"native-video")
+
+        recovery_catalog = MediaCatalog(self.root / "recovery.db")
+        result = recover_media(self.root, recovery_catalog)
+
+        self.assertEqual(result["scanned"], 1)
+        self.assertEqual(result["registered"], 1)
+        rows = recovery_catalog.list_videos(limit=10)
+        self.assertEqual(
+            [row["relative_path"] for row in rows],
+            ["cam1/GX010001.MP4"],
+        )
+        self.assertEqual(rows[0]["source"], "gopro_native")
 
     def test_video_list_filters_and_validation(self):
         for camera_id, name, start in (
@@ -368,6 +503,227 @@ class VideoApiTests(unittest.TestCase):
 
         self.assertEqual(bad_camera.status_code, 400)
         self.assertEqual(bad_range.status_code, 400)
+
+
+class StreamArchiveIndexerTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="agx-stream-index-test-"))
+        self.catalog = MediaCatalog(self.root / "catalog.db")
+        self.segment = (
+            self.root
+            / "cam1"
+            / "stream"
+            / "2026-12-03_17-48-10-301056.mp4"
+        )
+        self.segment.parent.mkdir(parents=True)
+        self.segment.write_bytes(b"stable-stream-segment")
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _indexer(self):
+        return StreamArchiveIndexer(
+            self.catalog,
+            root=self.root,
+            prober=lambda _: {
+                "duration_s": 48.6,
+                "width": 1280,
+                "height": 720,
+                "fps": 30000 / 1001,
+                "codec": "h264",
+            },
+        )
+
+    def test_indexes_only_after_segment_is_stable(self):
+        indexer = self._indexer()
+
+        first = indexer.scan()
+        second = indexer.scan()
+
+        self.assertEqual(first["indexed"], 0)
+        self.assertEqual(first["waiting_for_stability"], 1)
+        self.assertEqual(second["indexed"], 1)
+        row = self.catalog.list_videos(limit=1)[0]
+        self.assertEqual(row["source"], STREAM_SOURCE)
+        self.assertEqual(
+            row["relative_path"],
+            "cam1/stream/2026-12-03_17-48-10-301056.mp4",
+        )
+        self.assertIsNotNone(row["start_utc_ns"])
+        self.assertGreater(row["end_utc_ns"], row["start_utc_ns"])
+
+    def test_growing_segment_is_never_indexed(self):
+        indexer = self._indexer()
+
+        indexer.scan()
+        self.segment.write_bytes(b"stable-stream-segment-and-more-bytes")
+        growing = indexer.scan()
+
+        self.assertEqual(growing["indexed"], 0)
+        self.assertEqual(growing["waiting_for_stability"], 1)
+        self.assertEqual(self.catalog.count(), 0)
+
+        stable = indexer.scan()
+
+        self.assertEqual(stable["indexed"], 1)
+        self.assertEqual(self.catalog.count(), 1)
+
+    def test_utc_metadata_comes_from_the_segment_filename(self):
+        indexer = self._indexer()
+        indexer.scan()
+        indexer.scan()
+
+        row = self.catalog.list_videos(limit=1)[0]
+        expected_start = int(
+            datetime(
+                2026,
+                12,
+                3,
+                17,
+                48,
+                10,
+                301056,
+                tzinfo=timezone.utc,
+            ).timestamp()
+            * 1_000_000_000
+        )
+
+        self.assertEqual(row["start_utc_ns"], expected_start)
+        self.assertEqual(
+            row["end_utc_ns"],
+            expected_start + int(48.6 * 1_000_000_000),
+        )
+        self.assertEqual(row["duration_s"], 48.6)
+        self.assertEqual(row["width"], 1280)
+        self.assertEqual(row["height"], 720)
+        self.assertEqual(row["codec"], "h264")
+        self.assertEqual(row["telemetry_processed"], 0)
+        self.assertEqual(row["size_bytes"], len(b"stable-stream-segment"))
+        self.assertEqual(
+            row["sha256"],
+            hashlib.sha256(b"stable-stream-segment").hexdigest(),
+        )
+
+    def test_prunes_catalog_row_after_segment_disappears(self):
+        indexer = self._indexer()
+        indexer.scan()
+        indexer.scan()
+        self.segment.unlink()
+
+        result = indexer.scan()
+
+        self.assertEqual(result["pruned"], 1)
+        self.assertEqual(self.catalog.count(), 0)
+
+    def test_prune_keeps_native_rows(self):
+        self.catalog.upsert_video(
+            camera_id="cam1",
+            filename="GX010001.MP4",
+            relative_path="cam1/GX010001.MP4",
+            size_bytes=1,
+            sha256="4" * 64,
+        )
+        indexer = self._indexer()
+        indexer.scan()
+        indexer.scan()
+
+        result = indexer.scan()
+
+        self.assertEqual(result["pruned"], 0)
+        self.assertEqual(self.catalog.count(), 2)
+
+
+class StreamVideoApiTests(unittest.TestCase):
+    """El catálogo expone los segmentos de MediaMTX como videos de la API."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="agx-stream-api-test-"))
+        self.previous_root = os.environ.get("AGX_MEDIA_ROOT")
+        self.previous_db = os.environ.get("AGX_MEDIA_CATALOG_DB")
+        os.environ["AGX_MEDIA_ROOT"] = str(self.root)
+        os.environ["AGX_MEDIA_CATALOG_DB"] = str(self.root / "catalog.db")
+        self.catalog = MediaCatalog(catalog_path())
+        self.payload = bytes(range(256)) * 64
+        self.segment = (
+            self.root
+            / "cam1"
+            / "stream"
+            / "2026-12-03_17-48-10-301056.mp4"
+        )
+        self.segment.parent.mkdir(parents=True)
+        self.segment.write_bytes(self.payload)
+
+        indexer = StreamArchiveIndexer(
+            self.catalog,
+            root=self.root,
+            prober=lambda _: {
+                "duration_s": 48.6,
+                "width": 1280,
+                "height": 720,
+                "fps": 30000 / 1001,
+                "codec": "h264",
+            },
+        )
+        indexer.scan()
+        indexer.scan()
+
+    def tearDown(self):
+        if self.previous_root is None:
+            os.environ.pop("AGX_MEDIA_ROOT", None)
+        else:
+            os.environ["AGX_MEDIA_ROOT"] = self.previous_root
+        if self.previous_db is None:
+            os.environ.pop("AGX_MEDIA_CATALOG_DB", None)
+        else:
+            os.environ["AGX_MEDIA_CATALOG_DB"] = self.previous_db
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_stream_video_is_listed_with_source_and_supports_ranges(self):
+        async def scenario():
+            async with _client() as client:
+                listing = await client.get("/api/v1/videos")
+                detail = await client.get("/api/v1/videos")
+                return listing, detail
+
+        listing, _ = asyncio.run(scenario())
+
+        self.assertEqual(listing.status_code, 200)
+        items = listing.json()["items"]
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item["source"], STREAM_SOURCE)
+        self.assertEqual(item["camera_id"], "cam1")
+        self.assertEqual(
+            item["relative_path"],
+            "cam1/stream/2026-12-03_17-48-10-301056.mp4",
+        )
+        self.assertFalse(item["telemetry_processed"])
+        self.assertEqual(
+            item["playback_url"],
+            f"/api/v1/videos/{item['video_id']}/stream",
+        )
+        self.assertNotIn(str(self.root), json.dumps(listing.json()))
+
+    def test_stream_video_supports_byte_ranges(self):
+        video_id = self.catalog.list_videos(limit=1)[0]["video_id"]
+        url = f"/api/v1/videos/{video_id}/stream"
+
+        async def scenario():
+            async with _client() as client:
+                full = await client.get(url)
+                ranged = await client.get(url, headers={"Range": "bytes=10-19"})
+                return full, ranged
+
+        full, ranged = asyncio.run(scenario())
+
+        self.assertEqual(full.status_code, 200)
+        self.assertEqual(full.content, self.payload)
+        self.assertEqual(ranged.status_code, 206)
+        self.assertEqual(ranged.content, self.payload[10:20])
+        self.assertEqual(
+            ranged.headers["content-range"],
+            f"bytes 10-19/{len(self.payload)}",
+        )
 
 
 def scenario_with_id(video_id):

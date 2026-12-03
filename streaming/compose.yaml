@@ -41,9 +41,24 @@ services:
     # explícitamente.
     restart: unless-stopped
 
+    environment:
+      TZ: UTC
+
     volumes:
 
       # Archivo de configuración de MediaMTX.
       # ":ro" = read only.
       - ./mediamtx.yml:/mediamtx.yml:ro
-      - /home/jetson/gopro_media/streams:/recordings
+
+      # MediaMTX exige "%path" dentro de "recordPath", asi que la
+      # plantilla genera "/recordings/gopro_camN/...". Cada path se monta
+      # aqui contra el directorio canonico de la camara, de modo que el
+      # segmento aterrice en /home/jetson/gopro_media/camN/stream/ sin
+      # cambiar los nombres de los paths publicados ni los lectores.
+      #
+      # MediaMTX escribe como root: los archivos quedan root:root 0644
+      # (legibles por el usuario jetson del AGX Core). Los directorios
+      # "camN/stream" son del usuario jetson, que puede indexar y podar.
+      - /home/jetson/gopro_media/cam1/stream:/recordings/gopro_cam1
+      - /home/jetson/gopro_media/cam2/stream:/recordings/gopro_cam2
+      - /home/jetson/gopro_media/cam3/stream:/recordings/gopro_cam3

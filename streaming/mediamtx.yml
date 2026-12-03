@@ -42,6 +42,15 @@ webrtcAdditionalHosts:
 
 # Grabacion continua del stream publicado, independiente de la grabacion nativa de la GoPro.
 # Los segmentos se conservan indefinidamente bajo el almacenamiento central de la AGX.
+# MediaMTX exige que "recordPath" contenga el marcador "%path"
+# (validacion en internal/conf/path.go). Por eso la plantilla no puede
+# fija "/recordings/camN/stream/..." de forma literal.
+#
+# El mapeo gopro_camN -> camN se resuelve con los bind mounts de
+# streaming/compose.yaml: cada path se monta en el host bajo
+# /home/jetson/gopro_media/camN/stream. Asi el archivo termina en el
+# layout canonico camN/stream/<segmento>.mp4 sin renombrar los paths
+# publicados ni los lectores.
 pathDefaults:
   record: yes
   recordPath: /recordings/%path/%Y-%m-%d_%H-%M-%S-%f

@@ -736,6 +736,10 @@ class TransferStreamingTests(unittest.IsolatedAsyncioTestCase):
             camera = FakeTransferCamera()
 
             media_dir = Path(__file__).resolve().parents[1] / "data" / "media"
+            # ``data/media`` está en .gitignore: puede no existir en un clone
+            # limpio. Lo creamos para poder comprobar que la NX no deja copia.
+            created_media_dir = not media_dir.exists()
+            media_dir.mkdir(parents=True, exist_ok=True)
             before = sorted(p.name for p in media_dir.iterdir())
 
             result = await camera.transfer_media_to_agx(
@@ -763,6 +767,9 @@ class TransferStreamingTests(unittest.IsolatedAsyncioTestCase):
             )
             # La NX no guarda copia completa del MP4.
             self.assertEqual(before, after)
+
+            if created_media_dir and not after:
+                media_dir.rmdir()
 
         finally:
             source.shutdown()

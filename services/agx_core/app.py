@@ -31,6 +31,7 @@ from services.agx_core.fusion import (
     load_frame_timeline,
 )
 from services.agx_core.media_catalog import MediaCatalog
+from services.agx_core.media_indexer import StreamArchiveIndexer
 from services.agx_core.media_storage import (
     CAMERA_ID_PATTERN,
     FILENAME_PATTERN,
@@ -145,7 +146,7 @@ def _public_error(exc: BaseException) -> dict:
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    """Recupera la sesión activa y arranca el writer de telemetría."""
+    """Recupera estado y arranca tareas centrales de bajo impacto."""
 
     recovered = await asyncio.to_thread(_recover_active_session)
     application.state.recovered_active_session_id = (
@@ -161,6 +162,10 @@ async def lifespan(application: FastAPI):
                 session_id_provider=_active_session_id,
             )
         )
+    stream_indexer = StreamArchiveIndexer(media_catalog())
+    stream_indexer_task = asyncio.create_task(
+        _run_stream_indexer(stream_indexer)
+    )
     try:
         yield
     finally:
@@ -171,6 +176,11 @@ async def lifespan(application: FastAPI):
                 await writer_task
             except asyncio.CancelledError:
                 pass
+        stream_indexer_task.cancel()
+        try:
+            await stream_indexer_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(
@@ -183,6 +193,20 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.state.telemetry_store = telemetry_store
+
+
+async def _run_stream_indexer(indexer: StreamArchiveIndexer) -> None:
+    """Descubre de forma continua los segmentos de MediaMTX ya terminados."""
+    interval_s = max(float(os.getenv("AGX_STREAM_INDEX_INTERVAL_S", "30")), 2.0)
+    while True:
+        try:
+            await asyncio.to_thread(indexer.scan)
+        except Exception as exc:
+            print(
+                "[stream-indexer] "
+                f"escaneo fallido: {type(exc).__name__}: {exc}"
+            )
+        await asyncio.sleep(interval_s)
 
 
 async def _proxy(
@@ -1050,6 +1074,7 @@ async def media_frame_telemetry(
 def _video_payload(row: dict) -> dict:
     payload = dict(row)
     payload["telemetry_processed"] = bool(payload.get("telemetry_processed"))
+    payload["source"] = payload.get("source") or "gopro_native"
     payload["playback_url"] = f"/api/v1/videos/{payload['video_id']}/stream"
     return payload
 

@@ -22,6 +22,10 @@ DEFAULT_MEDIA_ROOT = "/data/gopro"
 CAMERA_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,255}$")
 
+# Carpeta donde MediaMTX deja los segmentos grabados de cada cámara.
+# El layout es ``camN/stream/<segmento>.mp4`` bajo la raíz de media.
+STREAM_SEGMENT_DIR = "stream"
+
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
 
@@ -169,8 +173,23 @@ def probe_media(path: str | Path) -> dict[str, Any]:
     }
 
 
+def is_stream_segment_path(relative_path: str) -> bool:
+    """Indica si la ruta relativa es un segmento de MediaMTX.
+
+    Solo los layout ``camN/stream/<segmento>.mp4`` se consideran segmentos
+    de stream. Los MP4 nativos (``camN/<archivo>.MP4``) no lo son.
+    """
+    parts = Path(relative_path).parts
+    return len(parts) >= 3 and parts[1] == STREAM_SEGMENT_DIR
+
+
 def iter_media_files(root: str | Path | None = None) -> Iterator[Path]:
-    """Itera archivos MP4 bajo la raíz, sin tocar nada."""
+    """Itera archivos MP4 nativos bajo la raíz, sin tocar nada.
+
+    Los segmentos de MediaMTX (``camN/stream/...``) quedan fuera: los
+    indexa ``media_indexer`` como ``mediamtx_stream`` y no son descargas
+    nativas de GoPro.
+    """
     base = Path(root) if root is not None else media_root()
     if not base.is_dir():
         return
@@ -180,5 +199,11 @@ def iter_media_files(root: str | Path | None = None) -> Iterator[Path]:
         if path.name.startswith("."):
             continue
         if path.suffix.lower() != ".mp4":
+            continue
+        try:
+            relative_path = path.relative_to(base).as_posix()
+        except ValueError:
+            continue
+        if is_stream_segment_path(relative_path):
             continue
         yield path

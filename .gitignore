@@ -19,6 +19,9 @@ videos_gopro/
 .vscode/
 .idea/
 
+# Indices de herramientas locales
+.codegraph/
+
 # Sistema
 .DS_Store
 Thumbs.db

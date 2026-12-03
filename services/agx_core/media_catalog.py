@@ -58,6 +58,7 @@ class MediaCatalog:
         sha256: str,
         metadata: dict[str, Any] | None = None,
         session_id: str | None = None,
+        source: str = "gopro_native",
     ) -> dict[str, Any]:
         """Registra un video o devuelve el existente si el SHA ya está.
 
@@ -80,6 +81,7 @@ class MediaCatalog:
             "fps": meta.get("fps"),
             "codec": meta.get("codec"),
             "session_id": session_id,
+            "source": source,
         }
 
         with closing(self._connect()) as connection:
@@ -116,6 +118,7 @@ class MediaCatalog:
                                 height = ?,
                                 fps = ?,
                                 codec = ?,
+                                source = ?,
                                 telemetry_processed = 0,
                                 session_id = COALESCE(session_id, ?),
                                 updated_at = ?
@@ -133,6 +136,7 @@ class MediaCatalog:
                                 values["height"],
                                 values["fps"],
                                 values["codec"],
+                                values["source"],
                                 values["session_id"],
                                 now,
                                 relative_path,
@@ -145,10 +149,10 @@ class MediaCatalog:
                             INSERT INTO videos (
                                 video_id, camera_id, filename, relative_path,
                                 size_bytes, sha256, start_utc_ns, end_utc_ns,
-                                duration_s, width, height, fps, codec,
+                                duration_s, width, height, fps, codec, source,
                                 telemetry_processed, session_id, created_at,
                                 updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                             """,
                             (
                                 video_id_for_sha(sha256),
@@ -164,6 +168,7 @@ class MediaCatalog:
                                 values["height"],
                                 values["fps"],
                                 values["codec"],
+                                values["source"],
                                 values["session_id"],
                                 now,
                                 now,
@@ -271,6 +276,37 @@ class MediaCatalog:
 
     def count(self) -> int:
         return self.count_videos()
+
+    def prune_missing_paths(
+        self,
+        *,
+        source: str,
+        existing_relative_paths: set[str],
+    ) -> int:
+        """Remove catalog rows for source files that no longer exist."""
+        if not self.path.exists():
+            return 0
+
+        with closing(self._connect()) as connection:
+            with connection:
+                rows = connection.execute(
+                    "SELECT relative_path FROM videos WHERE source = ?",
+                    (source,),
+                ).fetchall()
+                missing = [
+                    row["relative_path"]
+                    for row in rows
+                    if row["relative_path"] not in existing_relative_paths
+                ]
+                if missing:
+                    connection.executemany(
+                        """
+                        DELETE FROM videos
+                        WHERE relative_path = ? AND source = ?
+                        """,
+                        [(path, source) for path in missing],
+                    )
+        return len(missing)
 
     def count_videos(self, session_id: str | None = None) -> int:
         if not self.path.exists():
