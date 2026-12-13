@@ -1,0 +1,29 @@
+{
+  "rtsp_base": "rtsp://127.0.0.1:8554",
+  "cameras": {
+    "cam1": {
+      "mediamtx_path": "gopro_cam1",
+      "enabled": true,
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "description": "GoPro HERO10 Black del tren, stream de MediaMTX en la AGX."
+    },
+    "cam2": {
+      "mediamtx_path": "gopro_cam2",
+      "enabled": true,
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "description": "Segunda GoPro HERO10 Black, stream de MediaMTX en la AGX."
+    },
+    "cam3": {
+      "mediamtx_path": "gopro_cam3",
+      "enabled": false,
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "description": "GoPro MAX reservada. Mantener deshabilitada hasta su validacion especifica."
+    }
+  }
+}

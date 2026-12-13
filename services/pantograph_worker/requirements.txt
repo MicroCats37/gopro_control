@@ -1,0 +1,25 @@
+# Entorno local del worker del pantografo (AGX).
+#
+# El worker es un servicio aparte: no comparte entorno con el AGX Core, para
+# que el Core no cargue con PyTorch y para que el worker pueda usar la GPU
+# sin tocar los servicios que ya estan validados.
+#
+# Instalacion en la AGX (JetPack 6.x, CUDA 12.6):
+#
+#   python3 -m venv ~/.venvs/pantograph-worker
+#   ~/.venvs/pantograph-worker/bin/pip install -r requirements.txt \
+#       --extra-index-url https://pypi.nvidia.com
+#
+# PyGObject no se instala por pip: viene con el sistema (python3-gi y
+# gstreamer1.0-*). El pipeline usa nvv4l2decoder, que forma parte de los
+# plugins de GStreamer de la imagen de Jetson.
+#
+# NO se anade OpenCV: la imagen se procesa con Kornia y el JPEG se codifica
+# con Pillow (o torchvision como alternativa).
+
+torch==2.5.1
+kornia==0.7.3
+numpy==1.26.4
+pillow==11.0.0
+fastapi==0.141.1
+uvicorn==0.52.4

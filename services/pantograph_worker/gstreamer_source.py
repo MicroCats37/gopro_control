@@ -1,0 +1,283 @@
+"""Fuente de vídeo del worker: GStreamer ``appsink`` sobre RTSP o fichero.
+
+GStreamer se encarga del origen y del decodificado; el worker sólo recibe
+los fotogramas ya decodificados. ``gi`` se importa dentro del método que lo
+necesita para que el resto del paquete se pueda probar sin GStreamer
+instalado.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from dataclasses import dataclass
+from typing import Callable, Iterator
+
+from services.pantograph_worker.config import PantographCamera
+
+HARDWARE_DECODER = "nvv4l2decoder"
+SOFTWARE_DECODER = "avdec_h264"
+DECODER_ENV = "PANTOGRAPH_VIDEO_DECODER"
+OUTPUT_FORMAT_ENV = "PANTOGRAPH_OUTPUT_FORMAT"
+
+DEFAULT_LATENCY_MS = 200
+PULL_TIMEOUT_MS = 200
+
+
+class GstUnavailableError(RuntimeError):
+    """GStreamer (PyGObject) no está disponible en este entorno."""
+
+
+@dataclass(frozen=True)
+class VideoFrame:
+    """Un fotograma decodificado, en memoria, listo para el tensor."""
+
+    data: bytes
+    width: int
+    height: int
+    channels: int = 3
+    stride: int = 0
+    timestamp_ns: int = 0
+
+    @property
+    def effective_stride(self) -> int:
+        return self.stride or self.width * self.channels
+
+
+@dataclass(frozen=True)
+class BackoffPolicy:
+    """Espera exponencial entre reconexiones, con tope."""
+
+    base_delay_s: float = 1.0
+    factor: float = 2.0
+    max_delay_s: float = 15.0
+
+    def delay_for(self, attempt: int) -> float:
+        """Segundos a esperar antes del intento ``attempt`` (1 = el primero)."""
+
+        if attempt <= 0:
+            return 0.0
+        delay = self.base_delay_s * (self.factor ** (attempt - 1))
+        return min(delay, self.max_delay_s)
+
+
+def quote_pipeline_value(value: str) -> str:
+    """Escapa un valor para ir entre comillas en un pipeline de GStreamer."""
+
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _decoder() -> str:
+    return os.getenv(DECODER_ENV, HARDWARE_DECODER)
+
+
+def _output_format() -> str:
+    return os.getenv(OUTPUT_FORMAT_ENV, "RGB")
+
+
+def _convert_chain(decoder: str) -> str:
+    """Cadena de conversión a RGB.
+
+    En la AGX el decodificador de hardware es ``nvv4l2decoder`` y la
+    conversión la hace ``nvvidconv``. En un portátil no existe ninguno de
+    los dos, así que el modo fichero usa ``videoconvert``.
+    """
+
+    if decoder == HARDWARE_DECODER:
+        return "nvvidconv ! videoconvert ! "
+    return "videoconvert ! "
+
+
+def build_rtsp_pipeline(
+    camera: PantographCamera,
+    *,
+    decoder: str | None = None,
+    latency_ms: int = DEFAULT_LATENCY_MS,
+    output_format: str | None = None,
+) -> str:
+    """Pipeline RTSP -> decodificado -> ``appsink`` en RGB."""
+
+    selected_decoder = decoder or _decoder()
+    selected_format = output_format or _output_format()
+
+    return (
+        f'rtspsrc location="{quote_pipeline_value(camera.rtsp_url)}" '
+        "protocols=tcp "
+        f"latency={int(latency_ms)} ! "
+        "rtph264deparse ! h264parse ! "
+        f"{selected_decoder} ! "
+        f"{_convert_chain(selected_decoder)}"
+        f"video/x-raw,format={selected_format},width={camera.width},height={camera.height} ! "
+        "appsink name=sink emit-signals=false sync=false max-buffers=1 drop=true"
+    )
+
+
+def build_file_pipeline(
+    path: str,
+    *,
+    width: int = 1280,
+    height: int = 720,
+    decoder: str = SOFTWARE_DECODER,
+    output_format: str | None = None,
+) -> str:
+    """Pipeline de fichero local -> decodificado -> ``appsink`` en RGB.
+
+    Es el modo de prueba: el mismo contrato que el RTSP pero con un
+    decodificador de software, para poder ejercitar el worker sin cámara.
+    """
+
+    selected_format = output_format or _output_format()
+
+    return (
+        f'filesrc location="{quote_pipeline_value(path)}" ! '
+        "qtdemux ! h264parse ! "
+        f"{decoder} ! "
+        f"{_convert_chain(decoder)}"
+        f"video/x-raw,format={selected_format},width={int(width)},height={int(height)} ! "
+        "appsink name=sink emit-signals=false sync=false max-buffers=1 drop=true"
+    )
+
+
+def _import_gst():
+    """Importa PyGObject con el error de siempre cuando no está instalado."""
+
+    try:
+        import gi  # noqa: PLC0415 - import opcional y perezoso
+    except ImportError as exc:  # pragma: no cover - depende del entorno
+        raise GstUnavailableError(
+            "PyGObject no está instalado: el worker necesita GStreamer "
+            "(paquete python3-gi y los plugins base)."
+        ) from exc
+
+    try:
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst  # noqa: PLC0415 - import opcional
+    except (ImportError, ValueError) as exc:  # pragma: no cover
+        raise GstUnavailableError(
+            "no se pudo cargar GStreamer 1.0: instala los plugins base."
+        ) from exc
+
+    Gst.init(None)
+    return Gst
+
+
+def _caps_geometry(caps, channels: int) -> tuple[int, int, int]:
+    """Saca ``(width, height, stride)`` de las caps del sample."""
+
+    width = 0
+    height = 0
+    stride = 0
+
+    if caps is not None:
+        try:
+            structures = caps.get_structures()
+        except AttributeError:  # pragma: no cover - defensivo
+            structures = []
+
+        for structure in structures:
+            width = structure.get_value("width") or width
+            height = structure.get_value("height") or height
+            stride = structure.get_value("stride") or stride
+
+    if width <= 0 or height <= 0:
+        raise GstUnavailableError(
+            "el sample no trae las dimensiones del fotograma"
+        )
+
+    if stride <= 0:
+        stride = width * channels
+
+    return int(width), int(height), int(stride)
+
+
+class GstFrameReader:
+    """Lee fotogramas del ``appsink`` de un pipeline de GStreamer."""
+
+    def __init__(
+        self,
+        pipeline_description: str,
+        *,
+        pull_timeout_ms: int = PULL_TIMEOUT_MS,
+        on_state: Callable[[str], None] | None = None,
+    ) -> None:
+        self._pipeline_description = pipeline_description
+        self._pull_timeout_ms = pull_timeout_ms
+        self._on_state = on_state
+        self._pipeline = None
+        self._sink = None
+
+    def connect(self) -> None:
+        """Construye el pipeline y lo deja en PLAYING."""
+
+        gst = _import_gst()
+        self._pipeline = gst.parse_launch(self._pipeline_description)
+        self._sink = self._pipeline.get_by_name("sink")
+
+        if self._sink is None:
+            raise GstUnavailableError(
+                "el pipeline no expone un appsink llamado 'sink'"
+            )
+
+        self._pipeline.set_state(gst.State.PLAYING)
+        self._notify("connecting")
+
+    def disconnect(self) -> None:
+        """Detiene el pipeline y libera los recursos."""
+
+        if self._pipeline is None:
+            return
+
+        gst = _import_gst()
+        try:
+            self._pipeline.set_state(gst.State.NULL)
+        finally:
+            self._pipeline = None
+            self._sink = None
+            self._notify("stopped")
+
+    def read_frame(self) -> VideoFrame | None:
+        """Devuelve el siguiente fotograma o ``None`` si no llegó nada."""
+
+        if self._sink is None:
+            raise GstUnavailableError("el reader no está conectado")
+
+        sample = self._sink.emit("try-pull-sample", self._pull_timeout_ms * 1_000_000)
+        if sample is None:
+            return None
+
+        buffer_ = sample.get_buffer()
+        if buffer_ is None:
+            return None
+
+        gst = _import_gst()
+        caps = sample.get_caps()
+        width, height, stride = _caps_geometry(caps, channels=3)
+        data = buffer_.extract_dup(0, buffer_.get_size())
+
+        pts = buffer_.pts
+        if pts == gst.CLOCK_TIME_NONE:
+            timestamp_ns = time.monotonic_ns()
+        else:
+            timestamp_ns = int(pts) * 1000
+
+        return VideoFrame(
+            data=data,
+            width=width,
+            height=height,
+            channels=3,
+            stride=stride,
+            timestamp_ns=timestamp_ns,
+        )
+
+    def frames(self) -> Iterator[VideoFrame]:
+        """Itera fotogramas hasta que el pipeline se detiene."""
+
+        while True:
+            frame = self.read_frame()
+            if frame is None:
+                continue
+            yield frame
+
+    def _notify(self, state: str) -> None:
+        if self._on_state is not None:
+            self._on_state(state)

@@ -18,7 +18,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 import httpx
 
 from services.agx_core.catalog_schema import EVENT_TYPES, SESSION_STATUSES
@@ -42,6 +42,12 @@ from services.agx_core.media_storage import (
     resolve_media_path,
 )
 from services.agx_core.nx_client import NXGatewayClient
+from services.agx_core.pantograph import (
+    PantographWorkerClient,
+    PantographWorkerError,
+    allowed_camera,
+    pantograph_catalog,
+)
 from services.agx_core.session_store import (
     EventStore,
     SessionConflict,
@@ -64,6 +70,8 @@ from services.telemetry.api import (
 from services.telemetry.extract import FfmpegError, probe_container
 from services.telemetry.gpmf import GpmfError
 from services.telemetry.pipeline import process_video
+from services.pantograph_worker.config import InvalidCameraConfigError, UnknownCameraError
+from services.pantograph_worker.mjpeg import MIXED_CONTENT_TYPE
 
 nx = NXGatewayClient()
 telemetry_store = InfluxStore()
@@ -2055,3 +2063,100 @@ async def ws_sensors(websocket: WebSocket):
             )
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Worker del pantógrafo
+#
+# El Core no procesa imagen: habla con el worker del pantógrafo (servicio
+# local de la AGX) y le hace de proxy. La cámara se resuelve siempre contra
+# el catálogo permitido, así que ni el frontend ni el Core aceptan una URL
+# RTSP ni un comando de shell.
+# ---------------------------------------------------------------------------
+
+
+def _pantograph_worker_client() -> PantographWorkerClient:
+    return PantographWorkerClient()
+
+
+def _require_pantograph_camera(camera_id: str) -> None:
+    """Valida el ``camera_id`` contra el catálogo permitido del worker."""
+
+    try:
+        allowed_camera(camera_id)
+    except UnknownCameraError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except InvalidCameraConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+def _pantograph_http_error(exc: PantographWorkerError) -> HTTPException:
+    """Traduce el fallo del worker a una respuesta HTTP del Core."""
+
+    if exc.status_code == 404:
+        return HTTPException(status_code=404, detail=str(exc))
+
+    return HTTPException(status_code=502, detail=str(exc))
+
+
+@app.get("/api/v1/pantograph/cameras")
+async def pantograph_cameras() -> dict:
+    """Cámaras con worker de pantógrafo configurado."""
+
+    try:
+        cameras = pantograph_catalog().list()
+    except InvalidCameraConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    return {"ok": True, "cameras": [camera.to_dict() for camera in cameras]}
+
+
+@app.get("/api/v1/pantograph/{camera_id}/status")
+async def pantograph_status(camera_id: str) -> dict:
+    _require_pantograph_camera(camera_id)
+
+    try:
+        return await _pantograph_worker_client().status(camera_id)
+    except PantographWorkerError as exc:
+        raise _pantograph_http_error(exc) from exc
+
+
+@app.post("/api/v1/pantograph/{camera_id}/start")
+async def pantograph_start(camera_id: str) -> dict:
+    _require_pantograph_camera(camera_id)
+
+    try:
+        return await _pantograph_worker_client().start(camera_id)
+    except PantographWorkerError as exc:
+        raise _pantograph_http_error(exc) from exc
+
+
+@app.post("/api/v1/pantograph/{camera_id}/stop")
+async def pantograph_stop(camera_id: str) -> dict:
+    _require_pantograph_camera(camera_id)
+
+    try:
+        return await _pantograph_worker_client().stop(camera_id)
+    except PantographWorkerError as exc:
+        raise _pantograph_http_error(exc) from exc
+
+
+@app.get("/api/v1/pantograph/{camera_id}/video_feed")
+async def pantograph_video_feed(camera_id: str) -> StreamingResponse:
+    """Proxy MJPEG: el navegador nunca recibe RTSP ni controla procesos."""
+
+    _require_pantograph_camera(camera_id)
+
+    try:
+        iterator = await _pantograph_worker_client().stream_video_feed(camera_id)
+    except PantographWorkerError as exc:
+        raise _pantograph_http_error(exc) from exc
+
+    return StreamingResponse(
+        iterator,
+        media_type=MIXED_CONTENT_TYPE,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
