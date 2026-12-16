@@ -26,6 +26,7 @@ from typing import Any, Protocol, Sequence
 
 from services.pantograph_worker.calibration import (
     CentralityMeasurement,
+    NormalizedRect,
     PantographCalibration,
 )
 from services.pantograph_worker.contracts import (
@@ -43,6 +44,12 @@ from services.pantograph_worker.geometry import (
 )
 
 DEFAULT_MIN_CONFIDENCE = 0.15
+DEFAULT_SEARCH_ROI = NormalizedRect(
+    x=0.15,
+    y=0.03,
+    width=0.70,
+    height=0.50,
+)
 
 
 class ProcessingBackendUnavailableError(RuntimeError):
@@ -533,9 +540,9 @@ class KorniaPantographProcessor:
     La latencia que se devuelve es la del procesamiento (detección); el
     worker mide además la latencia total de la imagen.
 
-    Con una calibración el detector trabaja **dentro del ROI** y el
-    resultado se devuelve en coordenadas del fotograma completo: el recorte
-    es un detalle interno, ni el contrato ni el overlay dependen de él.
+    El detector trabaja dentro de la ROI calibrada o, si todavía no existe,
+    dentro de una ROI predeterminada conservadora. El resultado se devuelve
+    en coordenadas del fotograma completo: el recorte es un detalle interno.
     """
 
     def __init__(
@@ -544,10 +551,12 @@ class KorniaPantographProcessor:
         *,
         min_confidence: float = DEFAULT_MIN_CONFIDENCE,
         calibration: PantographCalibration | None = None,
+        search_roi: NormalizedRect | None = DEFAULT_SEARCH_ROI,
     ) -> None:
         self._detector = detector or NullDetector()
         self._min_confidence = min_confidence
         self._calibration = calibration
+        self._search_roi = search_roi
 
     @property
     def detector(self) -> GeometryDetector:
@@ -561,11 +570,21 @@ class KorniaPantographProcessor:
     def calibration(self, value: PantographCalibration | None) -> None:
         self._calibration = value
 
+    @property
+    def search_roi(self) -> NormalizedRect | None:
+        """ROI efectiva: la calibrada tiene prioridad sobre la predeterminada."""
+
+        if self._calibration is not None:
+            return self._calibration.roi
+        return self._search_roi
+
     def process(self, image: Any, *, timestamp_ns: int = 0) -> ProcessingResult:
         started = time.perf_counter()
 
+        calibration = self._calibration
+        search_roi = calibration.roi if calibration is not None else self._search_roi
         frame_size = self._frame_size(image)
-        crop, origin = self._crop(image, frame_size)
+        crop, origin = self._crop(image, frame_size, search_roi)
         detection = self._detector.detect(crop)
 
         lines = tuple(_translate_segment(line, origin) for line in detection.lines)
@@ -596,6 +615,7 @@ class KorniaPantographProcessor:
             detection,
             contact,
             frame_size,
+            calibration,
         )
 
         latency_ms = (time.perf_counter() - started) * 1000.0
@@ -617,7 +637,7 @@ class KorniaPantographProcessor:
             centrality=measurement.centrality if measurement else None,
             centrality_state=centrality_state,
             centrality_in_range=measurement.in_range if measurement else None,
-            calibration_version=self._calibration.schema_version if self._calibration else None,
+            calibration_version=calibration.schema_version if calibration else None,
             validity_reason=validity_reason,
         )
 
@@ -626,10 +646,11 @@ class KorniaPantographProcessor:
         detection: Detection,
         contact: Point | None,
         frame_size: tuple[int, int] | None,
+        calibration: PantographCalibration | None,
     ) -> tuple[CentralityMeasurement | None, CentralityState, str | None]:
         """Mide la centralidad del contacto y explica su estado."""
 
-        if self._calibration is None:
+        if calibration is None:
             return None, "unavailable", "no hay calibración cargada"
 
         if frame_size is None:
@@ -645,7 +666,7 @@ class KorniaPantographProcessor:
         if detection.confidence < self._min_confidence:
             return None, "unavailable", "confianza por debajo del mínimo"
 
-        measurement = self._calibration.measure(contact, frame_size[0], frame_size[1])
+        measurement = calibration.measure(contact, frame_size[0], frame_size[1])
 
         if getattr(self._detector, "validated", False):
             return measurement, "ok", None
@@ -675,14 +696,15 @@ class KorniaPantographProcessor:
         self,
         image: Any,
         frame_size: tuple[int, int] | None,
+        roi: NormalizedRect | None,
     ) -> tuple[Any, tuple[float, float]]:
         """Recorta al ROI y devuelve el origen del recorte en píxeles."""
 
-        if self._calibration is None or frame_size is None:
+        if roi is None or frame_size is None:
             return image, (0.0, 0.0)
 
         width, height = frame_size
-        x0, y0, x1, y1 = self._calibration.pixel_bounds(width, height)
+        x0, y0, x1, y1 = roi.pixel_bounds(width, height)
 
         if x1 <= x0 or y1 <= y0:
             return image, (0.0, 0.0)

@@ -83,6 +83,24 @@ umbrales **no están validados contra una cámara real**, así que la centralida
 se publica como `unvalidated`. Por defecto sigue mandando
 `PANTOGRAPH_DETECTOR=none` (`NullDetector`).
 
+### ROI de búsqueda predeterminada
+
+Sin una calibración guardada, el detector no busca en todo el fotograma. Usa
+una ROI normalizada conservadora que cubre el 70% central de la mitad superior:
+
+```json
+{ "x": 0.15, "y": 0.03, "width": 0.70, "height": 0.50 }
+```
+
+Esta ROI excluye el suelo y la mayor parte de las estructuras laterales, y se
+dibuja en azul en el overlay. Sólo limita la búsqueda visual: no inventa un
+eje físico ni publica milímetros. Para obtener `position_mm`, `offset_mm` y
+`centrality` sigue siendo necesaria la calibración del eje de trabajo.
+
+En el overlay del detector de contacto, el patín se dibuja en cian, el perfil
+superior en amarillo y su intersección con un marcador relleno de borde blanco.
+El radio del marcador escala con la resolución para seguir visible en 4K.
+
 ### Formato de la calibración (schema v1)
 
 ```json

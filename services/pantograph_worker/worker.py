@@ -91,6 +91,7 @@ class PantographWorker:
         self._device = device
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._calibration_lock = threading.Lock()
 
     @property
     def camera(self) -> PantographCamera:
@@ -103,6 +104,19 @@ class PantographWorker:
     @property
     def source(self) -> WorkerSource:
         return self._source
+
+    def set_calibration(self, calibration: PantographCalibration | None) -> None:
+        """Aplica una calibración nueva sin reconstruir el worker.
+
+        El detector busca dentro del ROI y la centralidad se proyecta sobre
+        el eje; al guardar una calibración desde el frontend no hace falta
+        reiniciar nada.
+        """
+
+        with self._calibration_lock:
+            self._calibration = calibration
+            if hasattr(self._processor, "calibration"):
+                self._processor.calibration = calibration
 
     @property
     def store(self) -> LatestFrameStore:
@@ -159,13 +173,18 @@ class PantographWorker:
             device=self._device,
         )
 
-        result = self._processor.process(tensor, timestamp_ns=frame.timestamp_ns)
+        with self._calibration_lock:
+            result = self._processor.process(tensor, timestamp_ns=frame.timestamp_ns)
+            calibration = self._calibration
+            search_roi = self._processor.search_roi
 
         rendered = draw_overlay(
             tensor.float() / 255.0,
             lines=result.lines,
             angle_state=result.angle_state,
-            calibration=self._calibration,
+            calibration=calibration,
+            search_roi=search_roi,
+            detector=result.detector,
             contact_point=result.contact_point,
             projected_point=result.projected_point,
             centrality_state=result.centrality_state,

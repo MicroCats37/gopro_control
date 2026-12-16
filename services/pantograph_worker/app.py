@@ -162,6 +162,8 @@ def _worker(
             ),
         )
         _workers[camera_id] = worker
+    elif calibration is not None:
+        worker.set_calibration(calibration)
 
     return worker
 

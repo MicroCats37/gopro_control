@@ -26,6 +26,7 @@ from services.pantograph_worker.geometry import (
     project_point_on_axis,
 )
 from services.pantograph_worker.processing import (
+    DEFAULT_SEARCH_ROI,
     Detection,
     KorniaContactStripDetector,
     KorniaPantographProcessor,
@@ -321,6 +322,18 @@ class ProcessorCentralityTests(unittest.TestCase):
         self.assertEqual(result.validity_reason, "no hay calibración cargada")
         self.assertIsNone(result.calibration_version)
 
+    def test_without_calibration_the_detector_uses_the_default_search_roi(self):
+        detector = FakeDetector(
+            Detection(confidence=0.9, contact_point=(100.0, 200.0))
+        )
+        processor = KorniaPantographProcessor(detector)
+
+        result = processor.process(FakeImage(1000, 1000))
+
+        self.assertEqual(detector.received_shape, (3, 500, 700))
+        self.assertEqual(result.contact_point, (250.0, 230.0))
+        self.assertEqual(result.centrality_state, "unavailable")
+
     def test_the_detector_works_inside_the_roi(self):
         detector = FakeDetector(Detection(confidence=0.9, contact_point=(100.0, 200.0)))
         processor = KorniaPantographProcessor(
@@ -332,6 +345,35 @@ class ProcessorCentralityTests(unittest.TestCase):
 
         # El ROI va de 250 a 750 en ambos ejes: el detector recibe 500x500.
         self.assertEqual(detector.received_shape, (3, 500, 500))
+
+    def test_each_frame_uses_one_calibration_snapshot(self):
+        original = self._calibration()
+        replacement = PantographCalibration.from_dict(
+            _payload(
+                work_axis={
+                    "start": {"x": 0.5, "y": 0.25},
+                    "end": {"x": 0.5, "y": 0.75},
+                    "span_mm": 600,
+                }
+            )
+        )
+
+        class SwitchingDetector:
+            name = "switching"
+            validated = False
+            processor = None
+
+            def detect(self, image):
+                self.processor.calibration = replacement
+                return Detection(confidence=0.9, contact_point=(100.0, 250.0))
+
+        detector = SwitchingDetector()
+        processor = KorniaPantographProcessor(detector, calibration=original)
+        detector.processor = processor
+
+        result = processor.process(FakeImage(1000, 1000))
+
+        self.assertAlmostEqual(result.position_mm, 120.0, places=6)
 
     def test_the_contact_is_translated_to_full_frame_coordinates(self):
         processor = KorniaPantographProcessor(
@@ -710,6 +752,23 @@ class OverlayTests(unittest.TestCase):
         # El borde superior lo pinta la banda de estado; el resto, el ROI.
         self.assertGreater(float(rendered[:, 300, 250].max()), 0.5)
         self.assertGreater(float(rendered[:, 500, 500].max()), 0.5)
+
+    def test_default_roi_and_contact_are_visible_without_calibration(self):
+        import torch
+
+        from services.pantograph_worker.overlay import draw_overlay
+
+        image = torch.zeros((3, 1000, 1000))
+        rendered = draw_overlay(
+            image,
+            angle_state="unavailable",
+            search_roi=DEFAULT_SEARCH_ROI,
+            contact_point=(500.0, 250.0),
+            centrality_state="unvalidated",
+        )
+
+        self.assertGreater(float(rendered[:, 30, 150].max()), 0.5)
+        self.assertGreater(float(rendered[:, 250, 500].max()), 0.5)
 
 
 if __name__ == "__main__":

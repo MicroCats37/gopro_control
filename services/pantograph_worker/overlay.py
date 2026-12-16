@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
-from services.pantograph_worker.calibration import PantographCalibration
+from services.pantograph_worker.calibration import NormalizedRect, PantographCalibration
 from services.pantograph_worker.contracts import AngleState
 from services.pantograph_worker.geometry import LineSegment
 
@@ -29,6 +29,9 @@ ROI_COLOR: tuple[float, float, float] = (0.30, 0.60, 1.00)
 AXIS_COLOR: tuple[float, float, float] = (0.10, 0.85, 0.85)
 CENTER_COLOR: tuple[float, float, float] = (1.00, 1.00, 1.00)
 PROJECTION_COLOR: tuple[float, float, float] = (1.00, 0.45, 0.85)
+STRIP_COLOR: tuple[float, float, float] = (0.10, 0.85, 1.00)
+UPPER_PROFILE_COLOR: tuple[float, float, float] = (1.00, 0.72, 0.15)
+CONTACT_OUTLINE_COLOR: tuple[float, float, float] = (1.00, 1.00, 1.00)
 
 DEFAULT_THICKNESS = 3.0
 DEFAULT_BAND_HEIGHT = 26
@@ -37,6 +40,21 @@ MARKER_RADIUS = 6
 
 def state_color(angle_state: str) -> tuple[float, float, float]:
     return STATE_COLORS.get(angle_state, STATE_COLORS["unavailable"])
+
+
+def detection_line_color(
+    detector: str,
+    index: int,
+    state: str,
+) -> tuple[float, float, float]:
+    """Colores semánticos para las dos rectas del detector de contacto."""
+
+    if detector == "kornia-contact-strip":
+        if index == 0:
+            return STRIP_COLOR
+        if index == 1:
+            return UPPER_PROFILE_COLOR
+    return state_color(state)
 
 
 def _draw_segment(
@@ -164,6 +182,8 @@ def draw_overlay(
     thickness: float = DEFAULT_THICKNESS,
     band_height: int = DEFAULT_BAND_HEIGHT,
     calibration: PantographCalibration | None = None,
+    search_roi: NormalizedRect | None = None,
+    detector: str = "none",
     contact_point: tuple[float, float] | None = None,
     projected_point: tuple[float, float] | None = None,
     centrality_state: AngleState | None = None,
@@ -174,23 +194,32 @@ def draw_overlay(
     banda superior lleva el color del estado, para que el operador sepa de
     un vistazo si el ángulo es real, heurístico o inexistente.
 
-    Con ``calibration`` se dibujan el ROI, el eje de trabajo, su punto
-    medio, la proyección del contacto y el propio contacto. Todos los
-    puntos están en coordenadas del fotograma completo.
+    La ROI de búsqueda se dibuja aunque todavía no haya calibración física.
+    Con ``calibration`` se añaden el eje de trabajo, su punto medio y la
+    proyección. Todos los puntos están en coordenadas del fotograma completo.
     """
 
     color = state_color(angle_state)
     result = _draw_band(image, color, band_height)
 
-    for segment in lines:
-        result = _draw_segment(result, segment, color, thickness)
+    for index, segment in enumerate(lines):
+        result = _draw_segment(
+            result,
+            segment,
+            detection_line_color(detector, index, angle_state),
+            thickness,
+        )
 
-    if calibration is not None:
+    effective_roi = calibration.roi if calibration is not None else search_roi
+    if effective_roi is not None:
         height, width = result.shape[-2:]
         frame_width = float(width)
         frame_height = float(height)
 
-        roi_x0, roi_y0, roi_x1, roi_y1 = calibration.roi.to_pixels(frame_width, frame_height)
+        roi_x0, roi_y0, roi_x1, roi_y1 = effective_roi.to_pixels(
+            frame_width,
+            frame_height,
+        )
         result = _draw_rect_outline(
             result,
             roi_x0,
@@ -201,6 +230,10 @@ def draw_overlay(
             thickness,
         )
 
+    if calibration is not None:
+        height, width = result.shape[-2:]
+        frame_width = float(width)
+        frame_height = float(height)
         axis_start, axis_end = calibration.axis_pixels(frame_width, frame_height)
         result = _draw_segment(
             result,
@@ -223,12 +256,22 @@ def draw_overlay(
                 PROJECTION_COLOR,
             )
 
-        if contact_point is not None:
-            result = _draw_marker(
-                result,
-                contact_point[0],
-                contact_point[1],
-                state_color(centrality_state or angle_state),
-            )
+    if contact_point is not None:
+        height, width = result.shape[-2:]
+        contact_radius = max(MARKER_RADIUS, int(round(min(height, width) * 0.012)))
+        result = _draw_marker(
+            result,
+            contact_point[0],
+            contact_point[1],
+            CONTACT_OUTLINE_COLOR,
+            radius=contact_radius + 3,
+        )
+        result = _draw_marker(
+            result,
+            contact_point[0],
+            contact_point[1],
+            state_color(centrality_state or angle_state),
+            radius=contact_radius,
+        )
 
     return result

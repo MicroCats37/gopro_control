@@ -39,6 +39,11 @@ from services.pantograph_worker.mjpeg import (
     build_multipart_part,
     multipart_stream,
 )
+from services.pantograph_worker.overlay import (
+    STRIP_COLOR,
+    UPPER_PROFILE_COLOR,
+    detection_line_color,
+)
 from services.pantograph_worker.processing import (
     Detection,
     KorniaPantographProcessor,
@@ -142,6 +147,16 @@ class ProcessorTests(unittest.TestCase):
     def test_unknown_detector_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "no soportado"):
             build_processor("legacy-detector")
+
+    def test_contact_detector_lines_have_distinct_semantic_colors(self):
+        self.assertEqual(
+            detection_line_color("kornia-contact-strip", 0, "unvalidated"),
+            STRIP_COLOR,
+        )
+        self.assertEqual(
+            detection_line_color("kornia-contact-strip", 1, "unvalidated"),
+            UPPER_PROFILE_COLOR,
+        )
 
     def test_heuristic_detection_is_published_as_unvalidated(self):
         processor = self._processor(
@@ -513,6 +528,54 @@ class WorkerApiTests(unittest.TestCase):
         self.assertEqual(allowed.status_code, 200)
         self.assertEqual(allowed.json()["camera_id"], "cam1")
         self.assertEqual(denied.status_code, 404)
+
+    def test_status_lookup_does_not_replace_an_existing_file_worker(self):
+        class FileWorker:
+            def __init__(self):
+                from services.pantograph_worker.worker import WorkerSource
+
+                self.source = WorkerSource.file("/clips/cam1.mp4")
+                self.stopped = False
+
+            def stop(self):
+                self.stopped = True
+
+        existing = FileWorker()
+        self._workers["cam1"] = existing
+
+        resolved = self.worker_app._worker("cam1")
+
+        self.assertIs(resolved, existing)
+        self.assertFalse(existing.stopped)
+
+    def test_existing_worker_receives_a_new_calibration_without_restart(self):
+        class FileWorker:
+            def __init__(self):
+                from services.pantograph_worker.worker import WorkerSource
+
+                self.source = WorkerSource.file("/clips/cam1.mp4")
+                self.stopped = False
+                self.calibration = None
+
+            def stop(self):
+                self.stopped = True
+
+            def set_calibration(self, calibration):
+                self.calibration = calibration
+
+        existing = FileWorker()
+        calibration = object()
+        self._workers["cam1"] = existing
+
+        resolved = self.worker_app._worker(
+            "cam1",
+            source_file="/clips/cam1.mp4",
+            calibration=calibration,
+        )
+
+        self.assertIs(resolved, existing)
+        self.assertIs(existing.calibration, calibration)
+        self.assertFalse(existing.stopped)
 
     def test_video_feed_streams_the_published_frame(self):
         store = LatestFrameStore()
