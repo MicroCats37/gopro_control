@@ -664,4 +664,14 @@ def build_processor(
             calibration=calibration,
         )
 
+    if detector_name == "cv2-contact":
+        from services.pantograph_worker.detector_cv2 import (  # noqa: PLC0415
+            Cv2ContactDetector,
+        )
+
+        return KorniaPantographProcessor(
+            Cv2ContactDetector(**kwargs),
+            calibration=calibration,
+        )
+
     return KorniaPantographProcessor(NullDetector(), calibration=calibration)
