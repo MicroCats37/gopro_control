@@ -82,6 +82,34 @@ def angle_between_lines(first: LineSegment, second: LineSegment) -> float:
     )
 
 
+def line_intersection(
+    first: LineSegment,
+    second: LineSegment,
+    *,
+    epsilon: float = 1e-9,
+) -> Point | None:
+    """Intersección de las rectas infinitas definidas por dos segmentos.
+
+    Devuelve ``None`` cuando las rectas son paralelas o casi paralelas. Los
+    límites de los segmentos no se aplican aquí: el detector valida después
+    que el punto resultante pertenezca al ROI.
+    """
+
+    px, py = first.x1, first.y1
+    rx, ry = first.direction
+    qx, qy = second.x1, second.y1
+    sx, sy = second.direction
+
+    denominator = rx * sy - ry * sx
+    if abs(denominator) <= epsilon:
+        return None
+
+    qpx = qx - px
+    qpy = qy - py
+    parameter = (qpx * sy - qpy * sx) / denominator
+    return (px + parameter * rx, py + parameter * ry)
+
+
 def is_near_vertical(
     line: LineSegment,
     *,

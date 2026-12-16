@@ -36,6 +36,8 @@ from services.pantograph_worker.contracts import (
 from services.pantograph_worker.geometry import (
     LineSegment,
     Point,
+    angle_between_lines,
+    line_intersection,
     pantograph_angle_degrees,
     select_pantograph_arms,
 )
@@ -140,7 +142,14 @@ class KorniaGradientDetector:
 
         gray = kornia.color.rgb_to_grayscale(image.float() / 255.0)
         blurred = kornia.filters.gaussian_blur2d(gray, (5, 5), (1.5, 1.5))
-        grad_x, grad_y = kornia.filters.sobel(blurred, normalized=True)
+        gradients = kornia.filters.spatial_gradient(
+            blurred,
+            mode="sobel",
+            order=1,
+            normalized=True,
+        )
+        grad_x = gradients[:, :, 0]
+        grad_y = gradients[:, :, 1]
         magnitude = torch.sqrt(grad_x * grad_x + grad_y * grad_y)
 
         threshold = torch.quantile(magnitude.flatten(), self.edge_percentile / 100.0)
@@ -157,7 +166,11 @@ class KorniaGradientDetector:
         gradient_angle = torch.atan2(grad_y[0, 0][rows, columns], grad_x[0, 0][rows, columns])
         line_angle = torch.rad2deg(gradient_angle + math.pi / 2.0) % 180.0
 
-        histogram = torch.zeros(self.orientation_bins, dtype=torch.float32)
+        histogram = torch.zeros(
+            self.orientation_bins,
+            dtype=torch.float32,
+            device=magnitude.device,
+        )
         bins = torch.clamp(
             (line_angle / 180.0 * self.orientation_bins).long(),
             0,
@@ -262,18 +275,12 @@ class KorniaGradientDetector:
 
 
 class KorniaContactStripDetector:
-    """Detector heurístico del **punto de contacto** del pantógrafo.
+    """Detector heurístico del punto de contacto, íntegramente en CUDA.
 
-    Working (todo dentro del ROI que le pasa el procesador):
-
-    1. La imagen se pasa a gris y se suaviza con una gaussiana.
-    2. El **hilo** (catenaria) se busca como la fila con más aristas
-       verticales continuas: una línea horizontal deja gradiente vertical
-       fuerte a lo largo de casi toda la anchura.
-    3. La **banda de contacto** (el strip) se busca como la banda contigua
-       de filas más brillantes, la más cercana al hilo.
-    4. El punto de contacto es el centroide de los píxeles brillantes de
-       esa banda, situado en la fila del hilo.
+    Dentro del ROI, ``|dy|`` aísla los bordes casi horizontales del patín y
+    ``|dx|`` los bordes transversales del perfil superior. Cada grupo se
+    ajusta por PCA ponderado y el contacto es la intersección geométrica de
+    las dos rectas. Sólo las coordenadas finales se convierten a Python.
 
     No es un modelo validado: ``validated`` es ``False`` y la centralidad
     se publica como ``unvalidated``. Los umbrales son heurísticos y no
@@ -286,13 +293,21 @@ class KorniaContactStripDetector:
     def __init__(
         self,
         *,
-        bright_percentile: float = 85.0,
-        wire_percentile: float = 97.0,
-        max_band_rows: int = 64,
+        edge_percentile: float = 92.0,
+        orientation_ratio: float = 1.25,
+        strip_band_rows: int = 20,
+        profile_band_columns: int = 64,
+        min_edge_pixels: int = 40,
+        min_line_length: float = 30.0,
+        min_intersection_angle: float = 35.0,
     ) -> None:
-        self.bright_percentile = bright_percentile
-        self.wire_percentile = wire_percentile
-        self.max_band_rows = max_band_rows
+        self.edge_percentile = edge_percentile
+        self.orientation_ratio = orientation_ratio
+        self.strip_band_rows = strip_band_rows
+        self.profile_band_columns = profile_band_columns
+        self.min_edge_pixels = min_edge_pixels
+        self.min_line_length = min_line_length
+        self.min_intersection_angle = min_intersection_angle
 
     def detect(self, image: Any) -> Detection:
         try:
@@ -306,7 +321,13 @@ class KorniaContactStripDetector:
         if image.dim() == 3:
             image = image.unsqueeze(0)
 
-        gray = kornia.color.rgb_to_grayscale(image.float() / 255.0)
+        pixels = image.float()
+        if not image.is_floating_point():
+            pixels = pixels / 255.0
+        else:
+            pixels = pixels.clamp(0.0, 1.0)
+
+        gray = kornia.color.rgb_to_grayscale(pixels)
         blurred = kornia.filters.gaussian_blur2d(gray, (5, 5), (1.5, 1.5))
         gradients = kornia.filters.spatial_gradient(
             blurred,
@@ -314,7 +335,8 @@ class KorniaContactStripDetector:
             order=1,
             normalized=True,
         )
-        grad_y = gradients[:, :, 1]
+        grad_x = gradients[0, 0, 0].abs()
+        grad_y = gradients[0, 0, 1].abs()
 
         height, width = int(blurred.shape[-2]), int(blurred.shape[-1])
         if height < 3 or width < 3:
@@ -323,128 +345,164 @@ class KorniaContactStripDetector:
                 notes="el ROI es demasiado pequeño para buscar el contacto",
             )
 
-        profile = blurred[0, 0].mean(dim=1)
-        vertical = grad_y[0, 0].abs()
+        magnitude = torch.sqrt(grad_x * grad_x + grad_y * grad_y)
+        threshold = torch.quantile(
+            magnitude.flatten(),
+            self.edge_percentile / 100.0,
+        )
+        strong = (magnitude > torch.finfo(magnitude.dtype).eps) & (
+            magnitude >= threshold
+        )
 
-        wire_threshold = torch.quantile(vertical, self.wire_percentile / 100.0)
-        continuity = (vertical >= wire_threshold).to(torch.float32).mean(dim=1)
-        wire_row = int(torch.argmax(continuity).item())
-
-        bright_threshold = torch.quantile(profile, self.bright_percentile / 100.0)
-        band = self._band_near(profile >= bright_threshold, wire_row)
-
-        if band is None:
+        horizontal = strong & (grad_y >= grad_x * self.orientation_ratio)
+        strip_score = (grad_y * horizontal.to(grad_y.dtype)).sum(dim=1)
+        if int(horizontal.sum().item()) < self.min_edge_pixels:
             return Detection(
                 confidence=0.0,
-                notes="no se encontró una banda brillante de contacto",
+                notes="no hay suficientes aristas horizontales para el patín",
             )
 
-        top, bottom = band
-        rows = blurred[0, 0, top : bottom + 1, :]
-        band_level = profile[top : bottom + 1].mean()
-        mask = (rows >= band_level).to(torch.float32)
-        weights = rows * mask
-        total = float(weights.sum().item())
-
-        if total <= 0.0:
+        strip_row = int(torch.argmax(strip_score).item())
+        row_grid = torch.arange(height, device=image.device).view(height, 1)
+        strip_band = (row_grid - strip_row).abs() <= self.strip_band_rows
+        strip_mask = horizontal & strip_band
+        strip = self._fit_line(strip_mask, grad_y)
+        if strip is None or not self._is_horizontal(strip):
             return Detection(
                 confidence=0.0,
-                notes="la banda de contacto no tiene píxeles brillantes",
+                notes="no se pudo ajustar la recta horizontal del patín",
             )
 
-        columns = torch.arange(width, dtype=torch.float32)
-        contact_x = float((weights.sum(dim=0) * columns).sum().item()) / total
-        contact_y = float(wire_row)
+        upper_rows = row_grid <= strip_row + self.strip_band_rows
+        transverse = (
+            strong
+            & (grad_x >= grad_y * self.orientation_ratio)
+            & upper_rows
+        )
+        profile_score = (grad_x * transverse.to(grad_x.dtype)).sum(dim=0)
+        if int(transverse.sum().item()) < self.min_edge_pixels:
+            return Detection(
+                lines=(strip,),
+                confidence=0.0,
+                notes="no hay suficientes aristas transversales para el perfil superior",
+            )
+
+        profile_column = int(torch.argmax(profile_score).item())
+        half_width = min(
+            max(self.profile_band_columns, width // 4),
+            max(1, width // 2),
+        )
+        column_grid = torch.arange(width, device=image.device).view(1, width)
+        profile_band = (column_grid - profile_column).abs() <= half_width
+        profile_mask = transverse & profile_band
+        profile = self._fit_line(profile_mask, grad_x)
+        if profile is None:
+            return Detection(
+                lines=(strip,),
+                confidence=0.0,
+                notes="no se pudo ajustar el perfil superior",
+            )
+
+        crossing_angle = angle_between_lines(strip, profile)
+        if crossing_angle < self.min_intersection_angle:
+            return Detection(
+                lines=(strip, profile),
+                confidence=0.0,
+                notes="el patín y el perfil superior no son suficientemente transversales",
+            )
+
+        contact = line_intersection(strip, profile)
+        if contact is None or not self._inside(contact, width, height):
+            return Detection(
+                lines=(strip, profile),
+                confidence=0.0,
+                notes="la intersección del patín y el perfil queda fuera del ROI",
+            )
 
         confidence = self._confidence(
-            continuity=float(continuity[wire_row].item()),
-            contrast=self._contrast(profile, band_level),
-            margin=self._margin(contact_x, width),
-            proximity=self._proximity(top, bottom, wire_row),
+            strip_pixels=int(strip_mask.sum().item()),
+            profile_pixels=int(profile_mask.sum().item()),
+            width=width,
+            height=height,
+            crossing_angle=crossing_angle,
         )
 
         return Detection(
-            lines=(),
-            keypoints=((contact_x, contact_y),),
+            lines=(strip, profile),
+            keypoints=(contact,),
             confidence=confidence,
-            notes="detección heurística de la banda de contacto",
-            contact_point=(contact_x, contact_y),
+            notes="intersección heurística del patín y el perfil superior",
+            contact_point=contact,
         )
 
-    def _band_near(self, bright: Any, wire_row: int) -> tuple[int, int] | None:
-        """Banda contigua de filas brillantes más cercana al hilo."""
+    def _fit_line(self, mask: Any, weights: Any) -> LineSegment | None:
+        """Ajusta por PCA ponderado los píxeles seleccionados en la GPU."""
 
-        flags = [bool(value) for value in bright.tolist()]
-        runs: list[tuple[int, int]] = []
-        start: int | None = None
+        import torch  # noqa: PLC0415 - import opcional y perezoso
 
-        for index, flag in enumerate(flags):
-            if flag and start is None:
-                start = index
-            elif not flag and start is not None:
-                runs.append((start, index - 1))
-                start = None
-
-        if start is not None:
-            runs.append((start, len(flags) - 1))
-
-        if not runs:
+        rows, columns = torch.nonzero(mask, as_tuple=True)
+        if rows.numel() < self.min_edge_pixels:
             return None
 
-        best = min(
-            runs,
-            key=lambda run: min(abs(run[0] - wire_row), abs(run[1] - wire_row)),
+        points = torch.stack(
+            [columns.to(torch.float32), rows.to(torch.float32)],
+            dim=1,
         )
+        selected_weights = weights[rows, columns].to(torch.float32)
+        total_weight = selected_weights.sum()
+        if float(total_weight.item()) <= 0.0:
+            return None
 
-        if best[1] - best[0] + 1 > self.max_band_rows:
-            top = max(best[0], wire_row - self.max_band_rows // 2)
-            return (top, min(best[1], top + self.max_band_rows - 1))
+        normalized = selected_weights / total_weight
+        centroid = (points * normalized[:, None]).sum(dim=0)
+        centered = points - centroid
+        covariance = centered.T @ (centered * normalized[:, None])
 
-        return best
+        try:
+            _, eigenvectors = torch.linalg.eigh(covariance)
+        except RuntimeError:  # pragma: no cover - defensivo
+            return None
+
+        direction = eigenvectors[:, -1]
+        projection = centered @ direction
+        start = centroid + direction * projection.min()
+        end = centroid + direction * projection.max()
+
+        segment = LineSegment(
+            x1=float(start[0].item()),
+            y1=float(start[1].item()),
+            x2=float(end[0].item()),
+            y2=float(end[1].item()),
+        )
+        if segment.length < self.min_line_length:
+            return None
+
+        return segment
 
     @staticmethod
-    def _contrast(profile: Any, band_level: Any) -> float:
-        """Contraste de la banda respecto al resto de la imagen."""
-
-        spread = float(profile.max().item()) - float(profile.min().item())
-        if spread <= 0.0:
-            return 0.0
-
-        contrast = (float(band_level) - float(profile.mean().item())) / spread
-        return max(0.0, min(1.0, contrast))
+    def _is_horizontal(segment: LineSegment, tolerance_degrees: float = 20.0) -> bool:
+        angle = segment.orientation_degrees
+        return min(angle, 180.0 - angle) <= tolerance_degrees
 
     @staticmethod
-    def _margin(contact_x: float, width: int) -> float:
-        """Margen del contacto respecto a los bordes del ROI."""
-
-        if width <= 1:
-            return 0.0
-
-        margin = min(contact_x, width - 1.0 - contact_x) / ((width - 1.0) / 2.0)
-        return max(0.0, min(1.0, margin))
-
-    def _proximity(self, top: int, bottom: int, wire_row: int) -> float:
-        """Cercanía de la banda brillante al hilo detectado."""
-
-        distance = abs((top + bottom) / 2.0 - wire_row)
-        return max(0.0, min(1.0, 1.0 - distance / max(1.0, self.max_band_rows)))
+    def _inside(point: Point, width: int, height: int) -> bool:
+        return 0.0 <= point[0] < width and 0.0 <= point[1] < height
 
     def _confidence(
         self,
         *,
-        continuity: float,
-        contrast: float,
-        margin: float,
-        proximity: float,
+        strip_pixels: int,
+        profile_pixels: int,
+        width: int,
+        height: int,
+        crossing_angle: float,
     ) -> float:
-        """Confianza heurística: cuanto más cerca de una banda nítida, más."""
+        """Combina soporte de ambas rectas y separación angular."""
 
-        score = (
-            0.4 * max(0.0, min(1.0, continuity))
-            + 0.3 * contrast
-            + 0.2 * margin
-            + 0.1 * proximity
-        )
+        strip_support = min(1.0, strip_pixels / max(1.0, float(width)))
+        profile_support = min(1.0, profile_pixels / max(1.0, float(height)))
+        angle_support = min(1.0, crossing_angle / 90.0)
+        score = 0.4 * strip_support + 0.4 * profile_support + 0.2 * angle_support
         return max(0.0, min(1.0, score))
 
 
@@ -664,14 +722,7 @@ def build_processor(
             calibration=calibration,
         )
 
-    if detector_name == "cv2-contact":
-        from services.pantograph_worker.detector_cv2 import (  # noqa: PLC0415
-            Cv2ContactDetector,
-        )
+    if detector_name == "none":
+        return KorniaPantographProcessor(NullDetector(), calibration=calibration)
 
-        return KorniaPantographProcessor(
-            Cv2ContactDetector(**kwargs),
-            calibration=calibration,
-        )
-
-    return KorniaPantographProcessor(NullDetector(), calibration=calibration)
+    raise ValueError(f"detector de pantógrafo no soportado: {detector_name!r}")

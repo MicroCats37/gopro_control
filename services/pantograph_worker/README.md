@@ -75,11 +75,12 @@ sobre el eje de trabajo**, no el ángulo:
 Los valores son **crudos**: un contacto fuera del eje se publica con su
 valor real y `centrality_in_range: false`. No se recorta en silencio.
 
-El detector de contacto (`kornia-contact-strip`) es **heurístico**: busca
-la fila con más aristas verticales continuas (el hilo) y la banda brillante
-más cercana (el strip de contacto), y toma el centroide de esa banda. Sus
-umbrales **no están validados contra una cámara real**, así que la
-centralidad se publica como `unvalidated`. Por defecto sigue mandando
+El detector de contacto (`kornia-contact-strip`) es **heurístico** y corre
+íntegramente con Kornia + PyTorch: separa el patín horizontal y el perfil
+superior mediante gradientes direccionales, ajusta ambas rectas por PCA
+ponderado y usa su intersección geométrica como punto de contacto. Sus
+umbrales **no están validados contra una cámara real**, así que la centralidad
+se publica como `unvalidated`. Por defecto sigue mandando
 `PANTOGRAPH_DETECTOR=none` (`NullDetector`).
 
 ### Formato de la calibración (schema v1)

@@ -1,8 +1,8 @@
 """Tests de la calibración del pantógrafo y de la centralidad del contacto.
 
 Ninguna de estas pruebas necesita ``torch``, ``kornia`` ni ``gi``: la
-calibración, la geometría y el contrato son Python puro. Lo único que se
-salta si no hay ``torch`` instalado es el dibujo del overlay.
+calibración, la geometría y el contrato son Python puro. Las pruebas del
+detector y del overlay se saltan si no están instalados ``torch`` y ``kornia``.
 """
 
 import csv
@@ -27,6 +27,7 @@ from services.pantograph_worker.geometry import (
 )
 from services.pantograph_worker.processing import (
     Detection,
+    KorniaContactStripDetector,
     KorniaPantographProcessor,
     NullDetector,
 )
@@ -39,11 +40,12 @@ from services.pantograph_worker.reports import (
 PACKAGE_ROOT = Path(__file__).resolve().parents[1] / "services" / "pantograph_worker"
 
 try:  # pragma: no cover - depende del entorno
+    import kornia  # noqa: F401
     import torch  # noqa: F401
 
-    HAS_TORCH = True
+    HAS_KORNIA = True
 except ImportError:  # pragma: no cover - depende del entorno
-    HAS_TORCH = False
+    HAS_KORNIA = False
 
 
 def _payload(**overrides) -> dict:
@@ -660,7 +662,32 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(offenders, [])
 
 
-@unittest.skipUnless(HAS_TORCH, "torch no está instalado en este entorno")
+@unittest.skipUnless(HAS_KORNIA, "torch/kornia no están instalados en este entorno")
+class KorniaContactDetectorTests(unittest.TestCase):
+    def test_detector_intersects_strip_and_upper_profile(self):
+        import torch
+
+        image = torch.zeros((3, 128, 192), dtype=torch.float32)
+        image[:, 78:82, 20:172] = 1.0
+        image[:, 10:82, 94:98] = 1.0
+        detector = KorniaContactStripDetector(
+            edge_percentile=85.0,
+            strip_band_rows=8,
+            profile_band_columns=32,
+            min_edge_pixels=10,
+            min_line_length=20.0,
+        )
+
+        detection = detector.detect(image)
+
+        self.assertIsNotNone(detection.contact_point)
+        self.assertEqual(len(detection.lines), 2)
+        self.assertAlmostEqual(detection.contact_point[0], 95.5, delta=5.0)
+        self.assertAlmostEqual(detection.contact_point[1], 79.5, delta=5.0)
+        self.assertGreater(detection.confidence, 0.15)
+
+
+@unittest.skipUnless(HAS_KORNIA, "torch/kornia no están instalados en este entorno")
 class OverlayTests(unittest.TestCase):
     """El overlay dibuja ROI, eje y contacto sin OpenCV."""
 

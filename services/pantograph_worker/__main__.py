@@ -24,7 +24,11 @@ def main() -> None:
     parser.add_argument(
         "--detector",
         default=os.getenv("PANTOGRAPH_DETECTOR", "none"),
-        choices=["none", "kornia-gradient-orientation"],
+        choices=[
+            "none",
+            "kornia-gradient-orientation",
+            "kornia-contact-strip",
+        ],
     )
     args = parser.parse_args()
 

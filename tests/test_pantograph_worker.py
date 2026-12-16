@@ -24,6 +24,7 @@ from services.pantograph_worker.geometry import (
     LineSegment,
     angle_between_lines,
     is_near_vertical,
+    line_intersection,
     select_pantograph_arms,
 )
 from services.pantograph_worker.gstreamer_source import (
@@ -42,6 +43,7 @@ from services.pantograph_worker.processing import (
     Detection,
     KorniaPantographProcessor,
     NullDetector,
+    build_processor,
 )
 from services.pantograph_worker.status import WorkerStatusTracker
 
@@ -63,6 +65,22 @@ class GeometryTests(unittest.TestCase):
         second = LineSegment(x1=50, y1=0, x2=50, y2=100)
 
         self.assertAlmostEqual(angle_between_lines(first, second), 0.0, places=6)
+
+    def test_line_intersection_returns_the_geometric_contact(self):
+        strip = LineSegment(10.0, 80.0, 190.0, 80.0)
+        profile = LineSegment(95.0, 10.0, 100.0, 120.0)
+
+        contact = line_intersection(strip, profile)
+
+        self.assertIsNotNone(contact)
+        self.assertAlmostEqual(contact[0], 98.1818, places=3)
+        self.assertAlmostEqual(contact[1], 80.0, places=3)
+
+    def test_parallel_lines_have_no_intersection(self):
+        first = LineSegment(0.0, 10.0, 100.0, 10.0)
+        second = LineSegment(0.0, 20.0, 100.0, 20.0)
+
+        self.assertIsNone(line_intersection(first, second))
 
     def test_near_vertical_detection(self):
         self.assertTrue(is_near_vertical(LineSegment(0, 0, 5, 100)))
@@ -115,6 +133,15 @@ class ProcessorTests(unittest.TestCase):
         self.assertIsNone(result.angle_degrees)
         self.assertEqual(result.angle_state, "unavailable")
         self.assertEqual(result.detector, "none")
+
+    def test_contact_detector_can_be_selected_without_loading_the_backend(self):
+        processor = build_processor("kornia-contact-strip")
+
+        self.assertEqual(processor.detector.name, "kornia-contact-strip")
+
+    def test_unknown_detector_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "no soportado"):
+            build_processor("legacy-detector")
 
     def test_heuristic_detection_is_published_as_unvalidated(self):
         processor = self._processor(
