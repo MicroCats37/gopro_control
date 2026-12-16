@@ -43,9 +43,29 @@ Orden de borrado:
    entregadas para liberar WAL y reutilizar páginas.
 
 Cada ``DELETE`` va en lotes cortos y con ``commit`` por lote. Así el lazo de
-adquisición puede intercalar sus ``INSERT`` entre lotes. No se hace ``VACUUM``:
-las páginas liberadas se reutilizan y el WAL se controla con
+adquisición puede intercalar sus ``INSERT`` entre lotes. No se hace ``VACUUM``
+completo: las páginas liberadas se reutilizan y el WAL se controla con
 ``wal_checkpoint(PASSIVE/TRUNCATE)``.
+
+Recuperación de espacio físico
+------------------------------
+
+Las bases **nuevas** se crean con ``PRAGMA auto_vacuum=INCREMENTAL``. Tras un
+borrado significativo de entregadas se ejecuta ``incremental_vacuum(N)`` con
+``N`` **acotado** para devolver al disco parte de las páginas libres, sin
+bloquear la adquisición ni pagar un ``VACUUM`` completo. En bases antiguas
+(``auto_vacuum=NONE``) el pragma es un no-op y el espacio sigue reutilizándose
+desde la freelist.
+
+Bloqueo de escritura por disco crítico
+--------------------------------------
+
+Si el filesystem baja de ``critical_free_disk_percent``, ``store()`` rechaza
+las escrituras nuevas con :class:`StorageWriteBlocked` **antes** de tocar
+SQLite, y el bloqueo solo se levanta cuando el espacio libre vuelve a estar
+por encima de ``min_free_disk_percent`` (histéresis). Nunca se borran filas
+pendientes (``delivered = 0``) para recuperar espacio: se prefiere dejar de
+escribir antes que perder datos aún no entregados.
 """
 
 from __future__ import annotations
@@ -58,7 +78,7 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-__all__ = ["SampleRecord", "SqliteStore"]
+__all__ = ["SampleRecord", "SqliteStore", "StorageWriteBlocked"]
 
 LOGGER = logging.getLogger("rpi_sensor_gateway.sqlite_store")
 
@@ -84,6 +104,25 @@ _MAX_SIZE_BATCHES_PER_RUN = 100
 _MAX_DISK_BATCHES_PER_RUN = 10
 #: WAL por encima de este tamaño (o del 10 % del máximo) se trunca.
 _MIN_WAL_TRUNCATE_BYTES = 64 * _BYTES_PER_MB
+#: Tope de páginas libres devueltas al disco por ciclo de limpieza.
+#: Con páginas de 4 KiB son ~16 MiB por ejecución: espacio devuelto de forma
+#: acotada, sin convertir la limpieza en un ``VACUUM`` completo.
+_MAX_INCREMENTAL_VACUUM_PAGES = 4096
+#: Tope de llamadas al pragma por ciclo (cada llamada devuelve al menos una
+#: página; el bucle solo se repite si el driver no agota la sentencia).
+_MAX_INCREMENTAL_VACUUM_CALLS = 8
+#: Valor de ``PRAGMA auto_vacuum`` para ``INCREMENTAL``.
+_AUTO_VACUUM_INCREMENTAL = 2
+
+
+class StorageWriteBlocked(RuntimeError):
+    """``store()`` rechazó la escritura por disco crítico.
+
+    Se lanza **antes** de tocar SQLite: no hay ``INSERT``, no hay transacción
+    y no se borra nada. Las filas pendientes (``delivered = 0``) siguen
+    intactas; el bloqueo se levanta cuando el espacio libre vuelve a estar
+    por encima de ``min_free_disk_percent``.
+    """
 
 
 class SampleRecord:
@@ -143,6 +182,10 @@ class SqliteStore:
         self._conn: Optional[sqlite3.Connection] = None
         self._writes = 0
         self._write_errors = 0
+        #: Tope de páginas libres a devolver al disco por ciclo (acotado).
+        self.max_incremental_vacuum_pages = _MAX_INCREMENTAL_VACUUM_PAGES
+        #: Bloqueo de escritura por disco crítico (histéresis).
+        self._writes_blocked = False
 
         # Estado del worker de retención, expuesto en /storage/status y /health.
         self.cleanup_active = False
@@ -157,6 +200,8 @@ class SqliteStore:
         self.cleanup_last_duration_s = 0.0
         self.cleanup_last_checkpoint: Optional[Dict[str, Any]] = None
         self.cleanup_last_error: Optional[str] = None
+        self.cleanup_last_vacuum: Optional[Dict[str, Any]] = None
+        self.cleanup_total_vacuum_pages = 0
 
     # ------------------------------------------------------------------
     # Ciclo de vida
@@ -172,11 +217,26 @@ class SqliteStore:
         conn = sqlite3.connect(self.path, check_same_thread=False, timeout=5.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
+        # ``auto_vacuum`` solo se puede fijar con la base vacía: en una base ya
+        # creada exigiría un ``VACUUM`` completo (lento y arriesgado con el
+        # disco lleno), así que solo se activa en bases nuevas.
+        if self._is_new_database(conn):
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
         conn.execute("PRAGMA journal_mode=WAL").fetchone()
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(_SCHEMA)
         conn.commit()
         self._conn = conn
+
+    @staticmethod
+    def _is_new_database(conn: sqlite3.Connection) -> bool:
+        """True si la base todavía no tiene ninguna página escrita."""
+
+        try:
+            row = conn.execute("PRAGMA page_count").fetchone()
+        except sqlite3.Error:
+            return False
+        return bool(row) and int(row[0]) == 0
 
     def close(self) -> None:
         with self._lock:
@@ -217,7 +277,22 @@ class SqliteStore:
         payload: Dict[str, Any],
         delivered: bool = False,
     ) -> int:
-        """Guarda una muestra y devuelve su ``id``."""
+        """Guarda una muestra y devuelve su ``id``.
+
+        Si el disco está por debajo de ``critical_free_disk_percent`` se
+        levanta :class:`StorageWriteBlocked` **sin** tocar SQLite: no se
+        inserta, no se borra nada y las pendientes siguen intactas.
+        """
+
+        if self._conn is None:
+            raise RuntimeError("SqliteStore no está abierto")
+        if self._apply_write_block(self._safe_free_disk_percent()):
+            self._write_errors += 1
+            raise StorageWriteBlocked(
+                "escritura bloqueada: disco libre por debajo de %s%% "
+                "(se reanuda a partir de %s%%)"
+                % (self.critical_free_disk_percent, self.min_free_disk_percent)
+            )
 
         created_at = time.time_ns()
         blob = json.dumps(payload, separators=(",", ":"), default=str)
@@ -353,6 +428,7 @@ class SqliteStore:
         newest = int(row[2]) if row and row[2] is not None else None
 
         state, disk_full_risk = self._evaluate_state(disk, sqlite, delivered)
+        writes_blocked = self._apply_write_block(disk["disk_free_percent"])
 
         bytes_per_record: Optional[float] = None
         if total > 0:
@@ -390,6 +466,7 @@ class SqliteStore:
             "wal_size_bytes": sqlite["wal_size_bytes"],
             "writes": self._writes,
             "write_errors": self._write_errors,
+            "writes_blocked": writes_blocked,
             "retention_seconds": self.retention_seconds,
             "indexes": indexes,
             "filesystem_total_bytes": disk["disk_total_bytes"],
@@ -434,6 +511,8 @@ class SqliteStore:
             "cleanup_last_duration_s": cleanup["cleanup_last_duration_s"],
             "cleanup_last_checkpoint": cleanup["cleanup_last_checkpoint"],
             "cleanup_last_error": cleanup["cleanup_last_error"],
+            "cleanup_last_vacuum": cleanup["cleanup_last_vacuum"],
+            "cleanup_total_vacuum_pages": cleanup["cleanup_total_vacuum_pages"],
         }
 
     def count(self, delivered: Optional[bool] = None) -> int:
@@ -463,6 +542,7 @@ class SqliteStore:
             "delivered": status["delivered_records"],
             "writes": status["writes"],
             "write_errors": status["write_errors"],
+            "writes_blocked": status["writes_blocked"],
             "retention_seconds": status["retention_seconds"],
             "storage_state": status["storage_state"],
             "disk_free_percent": status["disk_free_percent"],
@@ -544,6 +624,7 @@ class SqliteStore:
         size_batches = 0
         disk_batches = 0
         checkpoint: Optional[Dict[str, Any]] = None
+        vacuum: Optional[Dict[str, Any]] = None
         error: Optional[str] = None
         disk: Dict[str, Any] = self._disk_snapshot()
 
@@ -614,7 +695,14 @@ class SqliteStore:
 
             total_deleted = deleted_age + deleted_size + deleted_disk
 
-            # 4. Checkpoint tras limpieza significativa. Si no hubo borrado,
+            # 4. Devolver al disco un número acotado de páginas libres tras un
+            #    borrado real. Solo compacta páginas ya libres: no toca filas.
+            #    En bases antiguas (auto_vacuum=NONE) es un no-op. Va antes del
+            #    checkpoint para que este vacíe el WAL y trunque el fichero.
+            if total_deleted > 0:
+                vacuum = self._incremental_vacuum()
+
+            # 5. Checkpoint tras limpieza significativa. Si no hubo borrado,
             #    solo se trunca un WAL anormalmente grande.
             if total_deleted > 0:
                 significant = total_deleted >= self.batch_size
@@ -650,6 +738,9 @@ class SqliteStore:
                 self.cleanup_last_batches = age_batches + size_batches + disk_batches
                 self.cleanup_last_duration_s = round(duration, 6)
                 self.cleanup_last_checkpoint = checkpoint
+                self.cleanup_last_vacuum = vacuum
+                if vacuum is not None:
+                    self.cleanup_total_vacuum_pages += int(vacuum["reclaimed_pages"])
                 self.cleanup_last_error = error
 
         final = self.storage_status()
@@ -661,11 +752,13 @@ class SqliteStore:
             "pending_deleted": 0,
             "batches": age_batches + size_batches + disk_batches,
             "checkpoint": checkpoint,
+            "vacuum": vacuum,
             "duration_s": round(time.monotonic() - started, 6),
             "storage_state": final["storage_state"],
             "disk_full_risk": final["disk_full_risk"],
             "disk_free_percent": final["disk_free_percent"],
             "pending_records": final["pending_records"],
+            "writes_blocked": final["writes_blocked"],
             "error": error,
         }
 
@@ -707,6 +800,80 @@ class SqliteStore:
             cur = self._conn.execute(sql, tuple(params) + (self.batch_size,))
             self._conn.commit()
             return int(cur.rowcount or 0)
+
+    def _incremental_vacuum(self, max_pages: Optional[int] = None) -> Dict[str, Any]:
+        """Devuelve al disco como mucho ``max_pages`` páginas libres.
+
+        ``PRAGMA incremental_vacuum(N)`` solo actúa con
+        ``auto_vacuum=INCREMENTAL``; en bases antiguas es un no-op y el espacio
+        sigue reutilizándose desde la freelist. El tope evita que un ciclo de
+        limpieza se convierta en un ``VACUUM`` completo: se devuelve espacio
+        de forma acotada y el resto queda disponible para reutilizar.
+
+        El pragma se ejecuta con ``executescript`` porque ``execute()`` solo
+        da **un paso** de la sentencia (una página) y la reinicia; hay que
+        agotarla para que devuelva las ``N`` páginas pedidas.
+        """
+
+        limit = (
+            self.max_incremental_vacuum_pages
+            if max_pages is None
+            else int(max_pages)
+        )
+        limit = max(0, int(limit))
+        result: Dict[str, Any] = {
+            "requested_pages": limit,
+            "freelist_before": None,
+            "freelist_after": None,
+            "reclaimed_pages": 0,
+            "skipped": None,
+            "error": None,
+        }
+        with self._lock:
+            if self._conn is None:
+                result["skipped"] = "closed"
+                return result
+            try:
+                auto_vacuum = int(self._conn.execute("PRAGMA auto_vacuum").fetchone()[0])
+                if auto_vacuum != _AUTO_VACUUM_INCREMENTAL:
+                    result["skipped"] = "auto_vacuum_not_incremental"
+                    return result
+                before = int(self._conn.execute("PRAGMA freelist_count").fetchone()[0])
+                result["freelist_before"] = before
+                if before <= 0:
+                    result["freelist_after"] = before
+                    result["skipped"] = "no_freelist"
+                    return result
+                target = min(before, limit)
+                if target <= 0:
+                    result["freelist_after"] = before
+                    result["skipped"] = "no_budget"
+                    return result
+
+                reclaimed = 0
+                calls = 0
+                while reclaimed < target and calls < _MAX_INCREMENTAL_VACUUM_CALLS:
+                    pending_before = int(
+                        self._conn.execute("PRAGMA freelist_count").fetchone()[0]
+                    )
+                    self._conn.executescript(
+                        "PRAGMA incremental_vacuum(%d);" % (target - reclaimed)
+                    )
+                    pending_after = int(
+                        self._conn.execute("PRAGMA freelist_count").fetchone()[0]
+                    )
+                    gained = pending_before - pending_after
+                    calls += 1
+                    if gained <= 0:
+                        break
+                    reclaimed += gained
+
+                after = int(self._conn.execute("PRAGMA freelist_count").fetchone()[0])
+                result["freelist_after"] = after
+                result["reclaimed_pages"] = max(0, before - after)
+            except sqlite3.Error as exc:
+                result["error"] = str(exc)
+        return result
 
     def _checkpoint(self, truncate: bool = False) -> Dict[str, Any]:
         """Ejecuta ``wal_checkpoint`` y devuelve el resultado de SQLite."""
@@ -753,6 +920,8 @@ class SqliteStore:
                 "cleanup_last_duration_s": self.cleanup_last_duration_s,
                 "cleanup_last_checkpoint": self.cleanup_last_checkpoint,
                 "cleanup_last_error": self.cleanup_last_error,
+                "cleanup_last_vacuum": self.cleanup_last_vacuum,
+                "cleanup_total_vacuum_pages": self.cleanup_total_vacuum_pages,
             }
 
     def _sqlite_snapshot(self) -> Dict[str, Any]:
@@ -829,6 +998,35 @@ class SqliteStore:
             "wal_size_bytes": wal_size,
             "shm_size_bytes": shm_size,
         }
+
+    def _safe_free_disk_percent(self) -> Optional[float]:
+        """Porcentaje libre del disco, o ``None`` si no se puede determinar.
+
+        Un fallo al medir (plataforma sin ``statvfs``, error transitorio) no
+        debe bloquear la telemetría: si no se sabe, no se bloquea.
+        """
+
+        try:
+            return self._disk_snapshot()["disk_free_percent"]
+        except Exception:  # noqa: BLE001 - medición best-effort
+            return None
+
+    def _apply_write_block(self, free_percent: Optional[float]) -> bool:
+        """Actualiza el bloqueo de escritura y devuelve si está activo.
+
+        Histéresis: se bloquea por debajo de ``critical_free_disk_percent`` y
+        solo se desbloquea a partir de ``min_free_disk_percent``. Nunca borra
+        filas pendientes para recuperar espacio.
+        """
+
+        with self._state_lock:
+            if free_percent is not None:
+                if self._writes_blocked:
+                    if free_percent >= self.min_free_disk_percent:
+                        self._writes_blocked = False
+                elif free_percent < self.critical_free_disk_percent:
+                    self._writes_blocked = True
+            return self._writes_blocked
 
     def _disk_snapshot(self) -> Dict[str, Any]:
         """statvfs del filesystem que contiene la base de datos."""

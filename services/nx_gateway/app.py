@@ -1,15 +1,20 @@
 import asyncio
+import os
 from contextlib import asynccontextmanager
+from typing import Literal
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field
 
 from gopro_api import CameraRegistry
+from gopro_manager import PresetRejectedError
 from services.nx_gateway.sensor_bridge import RaspberrySensorBridge
+from services.power_control import PowerScheduler
 
 registry = CameraRegistry()
 sensor_bridge = RaspberrySensorBridge()
+power_scheduler = PowerScheduler()
 
 
 def _camera(camera_id: str):
@@ -35,6 +40,9 @@ def _settings_error(exc: Exception) -> HTTPException:
     """Mapea un fallo de configuración de video a un error HTTP."""
 
     message = str(exc)
+
+    if isinstance(exc, PresetRejectedError):
+        return HTTPException(status_code=409, detail=exc.detail)
 
     if isinstance(exc, ValueError):
         return HTTPException(status_code=400, detail=message)
@@ -120,10 +128,73 @@ class MediaTransferRequest(BaseModel):
     )
 
 
+class PowerRequest(BaseModel):
+    """Explicit acknowledgement required for a privileged power action."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: str = Field(description='Must be exactly "SHUTDOWN"')
+    reason: str = Field(min_length=1, max_length=500)
+    force: bool = False
+
+
+async def _require_empty_body(request: Request) -> None:
+    if (await request.body()).strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Este preset no acepta cuerpo de configuración",
+        )
+
+
+async def _clock_watcher() -> None:
+    """Mantiene el reloj de las GoPro en hora.
+
+    La GoPro sella con su propio reloj los ficheros que escribe a la tarjeta.
+    Sin batería su RTC se queda atrás y el material recién grabado aparece
+    con una fecha antigua, lo que lo hace imposible de encontrar. Por eso el
+    servicio lo comprueba de forma periódica y lo corrige solo: no depende
+    de que nadie pulse un botón.
+    """
+
+    interval = max(
+        float(os.getenv("GOPRO_CLOCK_CHECK_INTERVAL_S", "60")), 15.0
+    )
+    max_skew = float(os.getenv("GOPRO_CLOCK_MAX_SKEW_S", "60"))
+
+    while True:
+        await asyncio.sleep(interval)
+
+        for camera_id in registry.camera_ids():
+            try:
+                camera = registry.get(camera_id)
+                result = await asyncio.wait_for(
+                    camera.ensure_clock(max_skew_seconds=max_skew),
+                    timeout=30,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                print(
+                    f"[GoPro] Aviso del vigilante de reloj ({camera_id}):",
+                    repr(error),
+                )
+            else:
+                if result.get("synced"):
+                    print(
+                        f"[GoPro] {camera_id}: reloj corregido "
+                        f"(desfase de {result.get('skew_s')} s)"
+                    )
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    yield
-    await registry.shutdown()
+    watcher = asyncio.create_task(_clock_watcher())
+
+    try:
+        yield
+    finally:
+        watcher.cancel()
+        await registry.shutdown()
 
 
 app = FastAPI(
@@ -143,6 +214,48 @@ async def health():
         "ok": True,
         "service": "nx-edge-gateway",
         "cameras": registry.camera_ids(),
+    }
+
+
+@app.post("/api/v1/system/power/{target}", status_code=202)
+async def schedule_system_power(
+    target: Literal["raspberry", "nx"],
+    payload: PowerRequest,
+):
+    """Schedules one local/downstream poweroff after acknowledging AGX."""
+    if payload.confirm != "SHUTDOWN":
+        raise HTTPException(status_code=400, detail='confirm debe ser "SHUTDOWN"')
+
+    preflight = None
+    if target == "raspberry":
+        preflight = await sensor_bridge.health()
+        if not preflight.get("ok", False) and not payload.force:
+            return {
+                "ok": False,
+                "target": target,
+                "state": "unreachable",
+                "reason": payload.reason,
+                "preflight": preflight,
+            }
+
+    wrappers = {
+        "raspberry": os.getenv(
+            "NX_RASPBERRY_POWEROFF_WRAPPER",
+            "/usr/local/sbin/nx-rpi-poweroff",
+        ),
+        "nx": os.getenv("NX_POWEROFF_WRAPPER", "/usr/local/sbin/nx-poweroff"),
+    }
+    try:
+        result = await power_scheduler.schedule(target, wrappers[target])
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    return {
+        "ok": True,
+        "target": result.target,
+        "state": result.state,
+        "reason": payload.reason,
+        "preflight": preflight,
     }
 
 
@@ -250,6 +363,33 @@ async def camera_video_settings_update(
 
     try:
         return await controller.apply_video_settings(updates)
+    except Exception as exc:
+        raise _settings_error(exc) from exc
+
+
+@app.post("/api/v1/cameras/{camera_id}/presets/stream")
+async def camera_stream_preset(camera_id: str, request: Request):
+    await _require_empty_body(request)
+    try:
+        return await _camera(camera_id).start_stream_with_preset()
+    except Exception as exc:
+        raise _settings_error(exc) from exc
+
+
+@app.post("/api/v1/cameras/{camera_id}/presets/recording")
+async def camera_recording_preset(camera_id: str, request: Request):
+    await _require_empty_body(request)
+    try:
+        return await _camera(camera_id).apply_video_preset("recording")
+    except Exception as exc:
+        raise _settings_error(exc) from exc
+
+
+@app.post("/api/v1/cameras/{camera_id}/presets/recording/4k120")
+async def camera_recording_4k120_preset(camera_id: str, request: Request):
+    await _require_empty_body(request)
+    try:
+        return await _camera(camera_id).apply_video_preset("recording/4k120")
     except Exception as exc:
         raise _settings_error(exc) from exc
 

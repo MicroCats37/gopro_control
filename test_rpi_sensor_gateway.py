@@ -39,7 +39,10 @@ from services.rpi_sensor_gateway.config import (
 )
 from services.rpi_sensor_gateway.sensors.icm20948 import Icm20948Sensor, _s16
 from services.rpi_sensor_gateway.sensors.neo_m8p import NeoM8PSensor
-from services.rpi_sensor_gateway.storage.sqlite_store import SqliteStore
+from services.rpi_sensor_gateway.storage.sqlite_store import (
+    SqliteStore,
+    StorageWriteBlocked,
+)
 from services.rpi_sensor_gateway.telemetry.clock import (
     ClockSyncMonitor,
     parse_chrony_tracking,
@@ -655,6 +658,152 @@ class RetentionAndDiskSafetyTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Fail-safe de disco: bloqueo de escritura y recuperación de espacio
+# ---------------------------------------------------------------------------
+
+class DiskFailSafeTest(unittest.TestCase):
+    """auto_vacuum incremental, bloqueo de escritura y vacuum acotado."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "fail_safe.db")
+        self.store = SqliteStore(self.path, retention_seconds=1.0)
+        self.store.open()
+        self.addCleanup(self.store.close)
+        self.now = time_now_ns()
+
+    def _disk(self, free_percent):
+        total = 100
+        free = free_percent
+        return {
+            "disk_total_bytes": total,
+            "disk_used_bytes": total - free,
+            "disk_free_bytes": free,
+            "disk_free_percent": free_percent,
+        }
+
+    def _seed(self, count, delivered, utc_ns, payload_size=0):
+        payload = {"pad": "x" * payload_size}
+        ids = []
+        for index in range(count):
+            ids.append(
+                self.store.store(
+                    utc_ns + index,
+                    utc_ns + index,
+                    "zed_f9r",
+                    dict(payload, index=index),
+                    delivered=delivered,
+                )
+            )
+        return ids
+
+    def test_new_database_enables_incremental_auto_vacuum(self):
+        conn = sqlite3.connect(self.path)
+        try:
+            mode = conn.execute("PRAGMA auto_vacuum").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(mode, 2, "las bases nuevas deben usar INCREMENTAL")
+        self.assertEqual(self.store._sqlite_snapshot()["auto_vacuum"], 2)
+
+    def test_an_existing_database_is_not_reconfigured(self):
+        legacy = os.path.join(self.tmp.name, "legacy.db")
+        conn = sqlite3.connect(legacy)
+        try:
+            conn.execute("CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY)")
+            conn.commit()
+        finally:
+            conn.close()
+
+        store = SqliteStore(legacy, retention_seconds=1.0)
+        store.open()
+        self.addCleanup(store.close)
+        # Cambiar auto_vacuum en una base con datos exigiría un VACUUM completo.
+        self.assertEqual(store._sqlite_snapshot()["auto_vacuum"], 0)
+        vacuum = store._incremental_vacuum()
+        self.assertEqual(vacuum["skipped"], "auto_vacuum_not_incremental")
+        self.assertEqual(vacuum["reclaimed_pages"], 0)
+
+    def test_store_refuses_writes_under_critical_disk(self):
+        self.store._disk_snapshot = lambda: self._disk(5.0)
+        before = self.store.count()
+
+        with self.assertRaises(StorageWriteBlocked):
+            self.store.store(1, 2, "zed_f9r", {"a": 1})
+
+        # No se insertó nada: el rechazo ocurre antes de tocar SQLite.
+        self.assertEqual(self.store.count(), before)
+        status = self.store.storage_status()
+        self.assertTrue(status["writes_blocked"])
+        self.assertEqual(status["storage_state"], "critical")
+
+    def test_writes_resume_only_at_or_above_the_minimum(self):
+        self.store._disk_snapshot = lambda: self._disk(5.0)
+        with self.assertRaises(StorageWriteBlocked):
+            self.store.store(1, 2, "zed_f9r", {"a": 1})
+
+        # Entre crítico (10 %) y mínimo (20 %) el bloqueo se mantiene.
+        self.store._disk_snapshot = lambda: self._disk(15.0)
+        with self.assertRaises(StorageWriteBlocked):
+            self.store.store(2, 3, "zed_f9r", {"a": 2})
+        self.assertTrue(self.store.storage_status()["writes_blocked"])
+
+        # A partir del mínimo se desbloquea y vuelve a escribir.
+        self.store._disk_snapshot = lambda: self._disk(20.0)
+        new_id = self.store.store(3, 4, "zed_f9r", {"a": 3})
+        self.assertGreater(new_id, 0)
+        status = self.store.storage_status()
+        self.assertFalse(status["writes_blocked"])
+        self.assertEqual(self.store.count(), 1)
+
+    def test_blocking_never_deletes_pending_rows(self):
+        self.store._disk_snapshot = lambda: self._disk(50.0)
+        pending_ids = self._seed(3, False, self.now)
+        self._seed(2, True, self.now)
+
+        self.store._disk_snapshot = lambda: self._disk(5.0)
+        with self.assertRaises(StorageWriteBlocked):
+            self.store.store(self.now, self.now, "zed_f9r", {"a": 1})
+
+        result = self.store.run_cleanup(now_ns=self.now + 10_000_000_000)
+
+        self.assertEqual(result["pending_deleted"], 0)
+        self.assertEqual(self.store.count(delivered=False), 3)
+        self.assertEqual(
+            [record.id for record in self.store.pending()],
+            pending_ids,
+        )
+
+    def test_incremental_vacuum_is_bounded_after_delivered_deletion(self):
+        self.store._disk_snapshot = lambda: self._disk(60.0)
+        self.store.batch_size = 50
+        old = self.now - 7200 * 1_000_000_000
+        self._seed(300, True, old, payload_size=4000)
+        self._seed(3, False, old, payload_size=4000)
+        # Tope pequeño para comprobar que el vacuum está acotado.
+        self.store.max_incremental_vacuum_pages = 2
+
+        result = self.store.run_cleanup(now_ns=self.now)
+
+        self.assertEqual(result["deleted_by_age"], 300)
+        self.assertEqual(result["pending_deleted"], 0)
+        vacuum = result["vacuum"]
+        self.assertIsNotNone(vacuum)
+        self.assertIsNone(vacuum["error"])
+        self.assertGreaterEqual(vacuum["freelist_before"], 2)
+        self.assertEqual(vacuum["reclaimed_pages"], 2)
+        self.assertEqual(
+            vacuum["freelist_after"], vacuum["freelist_before"] - 2
+        )
+        # El checkpoint del WAL se conserva.
+        self.assertIsNotNone(result["checkpoint"])
+        self.assertIn("truncate", result["checkpoint"])
+        # Las pendientes siguen intactas.
+        self.assertEqual(self.store.count(delivered=False), 3)
+
+
+# ---------------------------------------------------------------------------
 # Contrato determinista y endpoints HTTP/WS
 # ---------------------------------------------------------------------------
 
@@ -954,6 +1103,62 @@ class ApiEndpointsTest(unittest.TestCase):
         self.assertEqual(status["pending_records"], 0)
         self.assertEqual(status["delivered_records"], total + 1)
         self.assertGreaterEqual(self.gateway.replay_batches, 3)
+
+
+class GatewayWriteBlockTest(unittest.TestCase):
+    """El lazo de muestreo sobrevive a un bloqueo de escritura por disco."""
+
+    def setUp(self):
+        from fastapi.testclient import TestClient
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        config = load_config()
+        object.__setattr__(
+            config,
+            "sqlite_path",
+            os.path.join(self.tmp.name, "blocked.db"),
+        )
+        self.application = create_app(config)
+        self.gateway = self.application.state.gateway
+
+        async def fake_start():
+            self.gateway.store.open()
+
+        async def fake_stop():
+            self.gateway.store.close()
+
+        self.gateway.start = fake_start
+        self.gateway.stop = fake_stop
+
+        self.client_context = TestClient(self.application)
+        self.client = self.client_context.__enter__()
+        self.addCleanup(self.client_context.__exit__, None, None, None)
+
+    def test_publish_survives_a_blocked_write_without_a_traceback(self):
+        self.gateway.store._disk_snapshot = lambda: {
+            "disk_total_bytes": 100,
+            "disk_used_bytes": 95,
+            "disk_free_bytes": 5,
+            "disk_free_percent": 5.0,
+        }
+        sample = self.gateway.build_sample()
+
+        with self.assertLogs("rpi_sensor_gateway", level="WARNING") as captured:
+            self.client.portal.call(self.gateway._publish, sample)
+
+        self.assertEqual(self.gateway.store_errors, 1)
+        self.assertEqual(self.gateway.published, 1)
+        self.assertEqual(self.gateway.store.count(), 0)
+        self.assertTrue(
+            all(record.exc_info is None for record in captured.records),
+            "un bloqueo de escritura no debe volcar un traceback",
+        )
+
+        health = self.client.get("/health").json()
+        self.assertTrue(health["writes_blocked"])
+        self.assertFalse(health["ok"])
+        self.assertEqual(health["storage_state"], "critical")
 
 
 def time_now_ns():

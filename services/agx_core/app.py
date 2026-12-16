@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from fastapi import (
     FastAPI,
@@ -20,7 +21,9 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse, StreamingResponse
 import httpx
+from pydantic import BaseModel, ConfigDict, Field
 
+from services.agx_core.calibration_store import CalibrationStore
 from services.agx_core.catalog_schema import EVENT_TYPES, SESSION_STATUSES
 from services.agx_core.fusion import (
     FrameOutOfRange,
@@ -70,16 +73,45 @@ from services.telemetry.api import (
 from services.telemetry.extract import FfmpegError, probe_container
 from services.telemetry.gpmf import GpmfError
 from services.telemetry.pipeline import process_video
+from services.power_control import PowerScheduler
+from services.pantograph_worker.calibration import CalibrationError, PantographCalibration
 from services.pantograph_worker.config import InvalidCameraConfigError, UnknownCameraError
 from services.pantograph_worker.mjpeg import MIXED_CONTENT_TYPE
 
 nx = NXGatewayClient()
 telemetry_store = InfluxStore()
+power_scheduler = PowerScheduler()
+
+
+class PowerRequest(BaseModel):
+    """Explicit acknowledgement required for a privileged power action."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: str = Field(description='Must be exactly "SHUTDOWN"')
+    reason: str = Field(min_length=1, max_length=500)
+    force: bool = False
+
+
+class PantographStartRequest(BaseModel):
+    """Arranque del worker del pantógrafo para una cámara.
+
+    ``source_file`` pide procesar un clip del catálogo en vez de la RTSP.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_file: str | None = None
 
 
 def media_catalog() -> MediaCatalog:
     """Catálogo SQLite de videos, configurable con AGX_MEDIA_CATALOG_DB."""
     return MediaCatalog(catalog_path())
+
+
+def calibration_store() -> CalibrationStore:
+    """Calibraciones del pantógrafo, en el mismo SQLite del catálogo."""
+    return CalibrationStore(catalog_path())
 
 
 def session_store() -> SessionStore:
@@ -290,6 +322,14 @@ async def _optional_json_body(request: Request) -> dict:
             detail="el cuerpo debe ser un objeto JSON",
         )
     return payload
+
+
+async def _require_empty_body(request: Request) -> None:
+    if (await request.body()).strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Este preset no acepta cuerpo de configuración",
+        )
 
 
 def _session_exception(exc: Exception) -> HTTPException:
@@ -522,7 +562,11 @@ async def cameras_disconnect():
 
 @app.post("/api/v1/cameras/record/start")
 async def cameras_record_start():
-    return await _proxy("POST", "/api/v1/cameras/record/start")
+    return await _proxy(
+        "POST",
+        "/api/v1/cameras/record/start",
+        timeout=_start_timeout(),
+    )
 
 
 @app.post("/api/v1/cameras/record/stop")
@@ -552,7 +596,11 @@ async def camera_battery(camera_id: str):
 
 @app.post("/api/v1/cameras/{camera_id}/record/start")
 async def camera_record_start(camera_id: str):
-    return await _proxy("POST", f"/api/v1/cameras/{camera_id}/record/start")
+    return await _proxy(
+        "POST",
+        f"/api/v1/cameras/{camera_id}/record/start",
+        timeout=_start_timeout(),
+    )
 
 
 @app.post("/api/v1/cameras/{camera_id}/record/stop")
@@ -562,7 +610,11 @@ async def camera_record_stop(camera_id: str):
 
 @app.post("/api/v1/cameras/{camera_id}/stream/start")
 async def camera_stream_start(camera_id: str):
-    return await _proxy("POST", f"/api/v1/cameras/{camera_id}/stream/start")
+    return await _proxy(
+        "POST",
+        f"/api/v1/cameras/{camera_id}/stream/start",
+        timeout=_start_timeout(),
+    )
 
 
 @app.post("/api/v1/cameras/{camera_id}/stream/stop")
@@ -595,6 +647,13 @@ def _transfer_timeout() -> float:
         return 900.0
 
 
+def _start_timeout() -> float:
+    try:
+        return float(os.getenv("AGX_NX_START_TIMEOUT", "45"))
+    except ValueError:
+        return 45.0
+
+
 @app.get("/api/v1/cameras/{camera_id}/settings/video")
 async def camera_video_settings(camera_id: str):
     _validate_camera_id(camera_id)
@@ -611,6 +670,39 @@ async def camera_video_settings_update(camera_id: str, request: Request):
         "PUT",
         f"/api/v1/cameras/{camera_id}/settings/video",
         json_body=await _json_body(request),
+    )
+
+
+@app.post("/api/v1/cameras/{camera_id}/presets/stream")
+async def camera_stream_preset(camera_id: str, request: Request):
+    _validate_camera_id(camera_id)
+    await _require_empty_body(request)
+    return await _proxy(
+        "POST",
+        f"/api/v1/cameras/{camera_id}/presets/stream",
+        timeout=_start_timeout(),
+    )
+
+
+@app.post("/api/v1/cameras/{camera_id}/presets/recording")
+async def camera_recording_preset(camera_id: str, request: Request):
+    _validate_camera_id(camera_id)
+    await _require_empty_body(request)
+    return await _proxy(
+        "POST",
+        f"/api/v1/cameras/{camera_id}/presets/recording",
+        timeout=_start_timeout(),
+    )
+
+
+@app.post("/api/v1/cameras/{camera_id}/presets/recording/4k120")
+async def camera_recording_4k120_preset(camera_id: str, request: Request):
+    _validate_camera_id(camera_id)
+    await _require_empty_body(request)
+    return await _proxy(
+        "POST",
+        f"/api/v1/cameras/{camera_id}/presets/recording/4k120",
+        timeout=_start_timeout(),
     )
 
 
@@ -1873,6 +1965,41 @@ async def sensors_health():
 
 
 # ---------------------------------------------------------------------------
+# Control de energía: rutas administrativas, deshabilitadas hasta que los
+# wrappers root se instalen explícitamente en cada host.
+# ---------------------------------------------------------------------------
+
+@app.post("/api/v1/system/power/{target}", status_code=202)
+async def schedule_system_power(
+    target: Literal["raspberry", "nx", "agx"],
+    payload: PowerRequest,
+):
+    if payload.confirm != "SHUTDOWN":
+        raise HTTPException(status_code=400, detail='confirm debe ser "SHUTDOWN"')
+
+    if target == "agx":
+        wrapper = os.getenv("AGX_POWEROFF_WRAPPER", "/usr/local/sbin/agx-poweroff")
+        try:
+            result = await power_scheduler.schedule(target, wrapper)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "target": result.target,
+            "state": result.state,
+            "reason": payload.reason,
+        }
+
+    result = await _proxy(
+        "POST",
+        f"/api/v1/system/power/{target}",
+        json_body=payload.model_dump(),
+        timeout=10.0,
+    )
+    return {"ok": True, "target": target, "upstream": result}
+
+
+# ---------------------------------------------------------------------------
 # Historial de telemetría persistida en InfluxDB (instancia propia 8087).
 # El timestamp de cada item es siempre source_utc_ns, nunca la recepción.
 # ---------------------------------------------------------------------------
@@ -2091,7 +2218,12 @@ def _require_pantograph_camera(camera_id: str) -> None:
 
 
 def _pantograph_http_error(exc: PantographWorkerError) -> HTTPException:
-    """Traduce el fallo del worker a una respuesta HTTP del Core."""
+    """Traduce el fallo del worker a una respuesta HTTP del Core.
+
+    Un 404 del worker significa que la cámara no existe en su catálogo: se
+    propaga como 404. El resto de fallos son del worker y se responden con
+    502, que es un error de puerta de enlace y no de la petición.
+    """
 
     if exc.status_code == 404:
         return HTTPException(status_code=404, detail=str(exc))
@@ -2116,19 +2248,42 @@ async def pantograph_status(camera_id: str) -> dict:
     _require_pantograph_camera(camera_id)
 
     try:
-        return await _pantograph_worker_client().status(camera_id)
+        payload = await _pantograph_worker_client().status(camera_id)
     except PantographWorkerError as exc:
         raise _pantograph_http_error(exc) from exc
+
+    return payload
 
 
 @app.post("/api/v1/pantograph/{camera_id}/start")
-async def pantograph_start(camera_id: str) -> dict:
+async def pantograph_start(
+    camera_id: str,
+    request: PantographStartRequest | None = None,
+) -> dict:
     _require_pantograph_camera(camera_id)
 
+    source_file = request.source_file if request else None
+    if source_file is not None:
+        try:
+            source_file = str(resolve_media_path(source_file))
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"source_file no válido: {exc}",
+            ) from exc
+
+    calibration = calibration_store().get(camera_id)
+
     try:
-        return await _pantograph_worker_client().start(camera_id)
+        payload = await _pantograph_worker_client().start(
+            camera_id,
+            source_file=source_file,
+            calibration=calibration.to_dict() if calibration else None,
+        )
     except PantographWorkerError as exc:
         raise _pantograph_http_error(exc) from exc
+
+    return payload
 
 
 @app.post("/api/v1/pantograph/{camera_id}/stop")
@@ -2136,14 +2291,20 @@ async def pantograph_stop(camera_id: str) -> dict:
     _require_pantograph_camera(camera_id)
 
     try:
-        return await _pantograph_worker_client().stop(camera_id)
+        payload = await _pantograph_worker_client().stop(camera_id)
     except PantographWorkerError as exc:
         raise _pantograph_http_error(exc) from exc
+
+    return payload
 
 
 @app.get("/api/v1/pantograph/{camera_id}/video_feed")
 async def pantograph_video_feed(camera_id: str) -> StreamingResponse:
-    """Proxy MJPEG: el navegador nunca recibe RTSP ni controla procesos."""
+    """Proxy del feed MJPEG del worker.
+
+    El navegador consume este multipart y nunca ve RTSP ni gestiona
+    procesos: el arranque y la parada van por los endpoints de control.
+    """
 
     _require_pantograph_camera(camera_id)
 
@@ -2160,3 +2321,60 @@ async def pantograph_video_feed(camera_id: str) -> StreamingResponse:
             "Pragma": "no-cache",
         },
     )
+
+
+@app.get("/api/v1/pantograph/{camera_id}/calibration")
+async def pantograph_calibration_get(camera_id: str) -> dict:
+    """La calibración (ROI + eje) guardada de una cámara, o ``null``."""
+
+    _require_pantograph_camera(camera_id)
+    calibration = calibration_store().get(camera_id)
+
+    return {
+        "ok": True,
+        "camera_id": camera_id,
+        "calibration": calibration.to_dict() if calibration else None,
+    }
+
+
+@app.put("/api/v1/pantograph/{camera_id}/calibration")
+async def pantograph_calibration_put(camera_id: str, request: Request) -> dict:
+    """Guarda la calibración que el operador dibujó en el frontend.
+
+    El ``camera_id`` viene de la ruta: el cuerpo sólo trae ``roi`` y
+    ``work_axis``. Se valida con el schema v1 del worker antes de guardar.
+    """
+
+    _require_pantograph_camera(camera_id)
+
+    try:
+        payload = await request.json()
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="la calibración no es JSON válido",
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=422,
+            detail="la calibración debe ser un objeto",
+        )
+
+    payload["camera_id"] = camera_id
+
+    try:
+        calibration = PantographCalibration.from_dict(payload)
+    except CalibrationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"calibración no válida: {exc}",
+        ) from exc
+
+    calibration_store().put(calibration)
+
+    return {
+        "ok": True,
+        "camera_id": camera_id,
+        "calibration": calibration.to_dict(),
+    }

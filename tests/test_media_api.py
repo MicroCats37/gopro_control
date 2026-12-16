@@ -27,9 +27,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
+from open_gopro.models.constants.statuses import StatusId
 
 from gopro_api.controller import CameraController
-from gopro_manager import GoProManager
+from gopro_manager import GoProManager, PresetRejectedError
+import services.nx_gateway.app as nx_app_module
 
 
 # ---------------------------------------------------------------------------
@@ -88,6 +90,8 @@ class FakeVideoCamera(GoProManager):
         hypersmooth,
         gps,
         only=None,
+        write_order=None,
+        preset_name=None,
     ):
         self.configure_calls.append(
             {
@@ -97,6 +101,8 @@ class FakeVideoCamera(GoProManager):
                 "hypersmooth": hypersmooth,
                 "gps": gps,
                 "only": set(only) if only is not None else None,
+                "write_order": write_order,
+                "preset_name": preset_name,
             }
         )
 
@@ -125,6 +131,14 @@ class FakeVideoCamera(GoProManager):
                 "hypersmooth": "ErrorCode.SUCCESS",
                 "gps": "ErrorCode.SUCCESS",
             },
+        }
+
+    async def get_runtime_camera_info(self):
+        return {
+            "model_name": "HERO10 Black",
+            "model_number": 10,
+            "firmware_version": "01.62",
+            "serial_number": "035100",
         }
 
 
@@ -379,6 +393,272 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await camera.apply_video_settings({"resolution": "1080"})
 
+    async def test_stream_preset_uses_fixed_values_and_preserves_hypersmooth(self):
+        camera = FakeVideoCamera()
+
+        result = await camera.apply_video_preset("stream")
+
+        self.assertEqual(result["preset"], "stream")
+        self.assertEqual(result["target"], {
+            "resolution": "1080",
+            "fps": 30,
+            "lens": "wide",
+        })
+        self.assertEqual(result["requested"].get("hypersmooth"), None)
+        self.assertEqual(camera.configure_calls[0]["hypersmooth"], "standard")
+        self.assertEqual(
+            camera.configure_calls[0]["write_order"],
+            ("fps", "resolution", "lens", "hypersmooth", "gps"),
+        )
+        self.assertIn("720p", result["notes"][0])
+
+    async def test_preset_is_idempotent_after_camera_confirms_target(self):
+        camera = FakeVideoCamera()
+
+        await camera.apply_video_preset("stream")
+        result = await camera.apply_video_preset("stream")
+
+        self.assertEqual(len(camera.configure_calls), 1)
+        self.assertEqual(result["changed"], [])
+
+class NXPresetRouteTests(unittest.TestCase):
+    def request(self, method, path, **kwargs):
+        async def scenario():
+            transport = httpx.ASGITransport(app=nx_app_module.app)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://nx",
+            ) as client:
+                return await client.request(method, path, **kwargs)
+
+        return asyncio.run(scenario())
+
+    def test_stream_route_applies_fixed_preset_without_body(self):
+        class StreamPresetCamera(FakeVideoCamera):
+            async def start_stream_with_preset(self):
+                preset = await self.apply_video_preset("stream")
+                return {"streaming": True, "preset": preset}
+
+        camera = StreamPresetCamera()
+
+        with mock.patch.object(nx_app_module, "_camera", return_value=camera):
+            response = self.request(
+                "POST", "/api/v1/cameras/cam2/presets/stream"
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["streaming"])
+        self.assertEqual(response.json()["preset"]["preset"], "stream")
+        self.assertEqual(camera.configure_calls[0]["resolution"], "1080")
+        self.assertEqual(camera.configure_calls[0]["fps"], 30)
+
+    def test_preset_routes_reject_raw_settings_body(self):
+        camera = FakeVideoCamera()
+
+        with mock.patch.object(nx_app_module, "_camera", return_value=camera):
+            response = self.request(
+                "POST",
+                "/api/v1/cameras/cam2/presets/recording",
+                json={"fps": 60},
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(camera.configure_calls, [])
+
+    def test_preset_route_exposes_camera_supported_options(self):
+        class RejectedCamera:
+            async def apply_video_preset(self, _preset):
+                raise PresetRejectedError(
+                    "recording/4k120",
+                    "fps",
+                    supported_options=[{"id": 8, "display_name": "NUM_30_0"}],
+                )
+
+        with mock.patch.object(nx_app_module, "_camera", return_value=RejectedCamera()):
+            response = self.request(
+                "POST", "/api/v1/cameras/cam2/presets/recording/4k120"
+            )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            response.json()["detail"]["supported_options"],
+            [{"id": 8, "display_name": "NUM_30_0"}],
+        )
+
+
+class AutoConnectionTests(unittest.IsolatedAsyncioTestCase):
+    def _camera(self):
+        return CameraController(
+            "cam2",
+            {"enabled": True, "serial": "035100"},
+        )
+
+    async def test_disconnected_operations_connect_and_report_new_connection(self):
+        cases = (
+            ("start_recording", (), "start_recording"),
+            ("start_stream", (), "start_stream"),
+            ("apply_video_preset", ("stream",), "apply_video_preset"),
+            ("apply_video_preset", ("recording",), "apply_video_preset"),
+            (
+                "apply_video_preset",
+                ("recording/4k120",),
+                "apply_video_preset",
+            ),
+        )
+
+        for method_name, args, parent_method in cases:
+            with self.subTest(operation=method_name):
+                camera = self._camera()
+                action = mock.AsyncMock(return_value={"ok": True})
+
+                with mock.patch.object(
+                    camera,
+                    "connect",
+                    new=mock.AsyncMock(return_value={"connected": True}),
+                ) as connect, mock.patch.object(
+                    GoProManager,
+                    parent_method,
+                    new=action,
+                ):
+                    result = await getattr(camera, method_name)(*args)
+
+                connect.assert_awaited_once_with()
+                action.assert_awaited_once()
+                self.assertTrue(result["connection_established"])
+                self.assertEqual(result["connection_attempts"], 1)
+
+    async def test_connected_operations_do_not_connect_again(self):
+        cases = (
+            ("start_recording", (), "start_recording"),
+            ("start_stream", (), "start_stream"),
+            ("apply_video_preset", ("stream",), "apply_video_preset"),
+            ("apply_video_preset", ("recording",), "apply_video_preset"),
+            (
+                "apply_video_preset",
+                ("recording/4k120",),
+                "apply_video_preset",
+            ),
+        )
+
+        for method_name, args, parent_method in cases:
+            with self.subTest(operation=method_name):
+                camera = self._camera()
+                camera.gopro = FakeGopro()
+                action = mock.AsyncMock(return_value={"ok": True})
+
+                with mock.patch.object(
+                    camera,
+                    "connect",
+                    new=mock.AsyncMock(),
+                ) as connect, mock.patch.object(
+                    GoProManager,
+                    parent_method,
+                    new=action,
+                ):
+                    result = await getattr(camera, method_name)(*args)
+
+                connect.assert_not_awaited()
+                action.assert_awaited_once()
+                self.assertFalse(result["connection_established"])
+                self.assertEqual(result["connection_attempts"], 0)
+
+    async def test_stop_recording_recovers_physical_state_after_restart(self):
+        class StateResponse:
+            ok = True
+            status = "ErrorCode.SUCCESS"
+            data = {StatusId.ENCODING: True}
+
+        class HttpCommand:
+            async def get_camera_state(self):
+                return StateResponse()
+
+        class RecordingGopro:
+            is_open = True
+            http_command = HttpCommand()
+
+        camera = self._camera()
+
+        async def connect():
+            camera.gopro = RecordingGopro()
+            return {"connected": True}
+
+        stop = mock.AsyncMock(return_value={"ok": True, "recording": False})
+
+        with mock.patch.object(camera, "connect", new=connect), mock.patch.object(
+            GoProManager,
+            "stop_recording",
+            new=stop,
+        ):
+            result = await camera.stop_recording()
+
+        stop.assert_awaited_once()
+        self.assertTrue(result["connection_established"])
+        self.assertEqual(result["connection_attempts"], 1)
+
+    async def test_failed_connection_prevents_operational_actions(self):
+        cases = (
+            ("start_recording", (), "start_recording"),
+            ("start_stream", (), "start_stream"),
+            ("apply_video_preset", ("stream",), "apply_video_preset"),
+            ("apply_video_preset", ("recording",), "apply_video_preset"),
+            (
+                "apply_video_preset",
+                ("recording/4k120",),
+                "apply_video_preset",
+            ),
+        )
+
+        for method_name, args, parent_method in cases:
+            with self.subTest(operation=f"{method_name}{args}"):
+                camera = self._camera()
+                action = mock.AsyncMock(return_value={"ok": True})
+
+                with mock.patch.object(
+                    camera,
+                    "connect",
+                    new=mock.AsyncMock(side_effect=RuntimeError("USB no disponible")),
+                ) as connect, mock.patch.object(
+                    GoProManager,
+                    parent_method,
+                    new=action,
+                ), mock.patch(
+                    "gopro_api.controller.asyncio.sleep",
+                    new=mock.AsyncMock(),
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "tras 3 intentos: USB no disponible",
+                    ):
+                        await getattr(camera, method_name)(*args)
+
+                self.assertEqual(connect.await_count, 3)
+                action.assert_not_awaited()
+
+    async def test_connection_retries_until_a_later_attempt_succeeds(self):
+        camera = self._camera()
+        action = mock.AsyncMock(return_value={"ok": True})
+
+        with mock.patch.object(
+            camera,
+            "connect",
+            new=mock.AsyncMock(
+                side_effect=[RuntimeError("reiniciando USB"), {"connected": True}]
+            ),
+        ) as connect, mock.patch.object(
+            GoProManager,
+            "start_stream",
+            new=action,
+        ), mock.patch(
+            "gopro_api.controller.asyncio.sleep",
+            new=mock.AsyncMock(),
+        ) as sleep:
+            result = await camera.start_stream()
+
+        self.assertEqual(connect.await_count, 2)
+        sleep.assert_awaited_once_with(0.75)
+        self.assertTrue(result["connection_established"])
+        self.assertEqual(result["connection_attempts"], 2)
+
 
 # ---------------------------------------------------------------------------
 # Recuperación del control USB tras un ciclo MEDIA
@@ -501,6 +781,36 @@ class MediaNormalizationTests(unittest.TestCase):
             item["download_url"],
             "http://172.21.100.51:8080/videos/DCIM/100GOPRO/GX010673.MP4",
         )
+
+
+class CompletedMediaTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ignores_empty_video_markers_when_listing_and_selecting_latest(self):
+        camera = FakeMediaCamera()
+        camera.list_media = mock.AsyncMock(
+            return_value={
+                "camera_ip": camera.camera_ip,
+                "files": [
+                    {
+                        "filename": "100GOPRO/GX010724.MP4",
+                        "type": "video",
+                        "creation_timestamp": "1700000200",
+                        "size_bytes": 0,
+                    },
+                    {
+                        "filename": "100GOPRO/GX010723.MP4",
+                        "type": "video",
+                        "creation_timestamp": "1700000100",
+                        "size_bytes": 2048,
+                    },
+                ],
+            }
+        )
+
+        listing = await camera.list_media_items(media_type="video")
+        latest = await camera.get_latest_media_item()
+
+        self.assertEqual([item["name"] for item in listing["items"]], ["GX010723.MP4"])
+        self.assertEqual(latest["item"]["name"], "GX010723.MP4")
 
 
 class FakeMediaCamera(GoProManager):

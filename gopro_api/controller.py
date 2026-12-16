@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import os
 from typing import Any
 
@@ -7,6 +8,10 @@ from open_gopro.models import constants
 from open_gopro.models.constants.statuses import StatusId
 
 from gopro_manager import GoProManager
+
+
+OPERATION_CONNECT_ATTEMPTS = 3
+OPERATION_CONNECT_RETRY_DELAY_S = 0.75
 
 
 class CameraController(GoProManager):
@@ -80,6 +85,19 @@ class CameraController(GoProManager):
             "notes": self.notes,
         }
 
+    async def ensure_clock(self, max_skew_seconds: float = 60.0) -> dict:
+        """Comprueba el reloj de la GoPro bajo el lock de la cámara.
+
+        La comprobación periódica la hace el servicio de la NX: la cámara
+        puede perder la hora después de haberla conectado, así que ajustar
+        el reloj solo al conectar no basta.
+        """
+
+        async with self.lock:
+            return await super().ensure_clock(
+                max_skew_seconds=max_skew_seconds
+            )
+
     async def _new_wired_gopro(self) -> WiredGoPro:
         if not self.enabled:
             raise RuntimeError(f"{self.camera_id}: cámara deshabilitada")
@@ -107,6 +125,7 @@ class CameraController(GoProManager):
             try:
                 self.gopro = await self._new_wired_gopro()
                 self.camera_ip = str(self.gopro.ip_address)
+                await self._sync_camera_clock()
 
                 return {
                     "camera_id": self.camera_id,
@@ -239,11 +258,70 @@ class CameraController(GoProManager):
                 "timestamp": self._timestamp(),
             }
 
+    async def _connect_for_operation(self) -> dict[str, int | bool]:
+        """Conecta bajo demanda con reintentos limitados para recuperación USB."""
+        if self.gopro is not None and self.gopro.is_open:
+            return {"connection_established": False, "connection_attempts": 0}
+
+        last_error = None
+        for attempt in range(1, OPERATION_CONNECT_ATTEMPTS + 1):
+            try:
+                await self.connect()
+                return {
+                    "connection_established": True,
+                    "connection_attempts": attempt,
+                }
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_error = exc
+                if attempt < OPERATION_CONNECT_ATTEMPTS:
+                    await asyncio.sleep(OPERATION_CONNECT_RETRY_DELAY_S)
+
+        raise RuntimeError(
+            f"{self.camera_id}: no se pudo conectar la GoPro tras "
+            f"{OPERATION_CONNECT_ATTEMPTS} intentos: {last_error}"
+        ) from last_error
+
+    async def start_recording(self):
+        connection = await self._connect_for_operation()
+        result = await super().start_recording()
+        if isinstance(result, dict):
+            result.update(connection)
+        return result
+
+    async def stop_recording(self):
+        """Stops the physical shutter even when the NX service restarted.
+
+        A service restart clears the in-memory ``recording`` flag while the
+        GoPro can still be encoding. Re-read the physical status before
+        delegating to the validated shutter-stop implementation.
+        """
+        connection = await self._connect_for_operation()
+
+        if not self.recording:
+            response = await self.gopro.http_command.get_camera_state()
+            if not response.ok:
+                raise RuntimeError(
+                    f"{self.camera_id}: no se pudo leer el estado de grabación: "
+                    f"{response.status}"
+                )
+            self.recording = bool((response.data or {}).get(StatusId.ENCODING, False))
+
+        result = await super().stop_recording()
+        if isinstance(result, dict):
+            result["camera_id"] = self.camera_id
+            result["serial"] = self.serial
+            result.update(connection)
+        return result
+
     async def start_stream(self):
+        connection = await self._connect_for_operation()
         result = await super().start_stream()
         if isinstance(result, dict):
             result["camera_id"] = self.camera_id
             result["serial"] = self.serial
+            result.update(connection)
             result.setdefault("mediamtx", {})
             result["mediamtx"].update(
                 {
@@ -255,6 +333,23 @@ class CameraController(GoProManager):
                 }
             )
         return result
+
+    async def apply_video_preset(self, preset: str) -> dict:
+        connection = await self._connect_for_operation()
+        result = await super().apply_video_preset(preset)
+        if isinstance(result, dict):
+            result.update(connection)
+        return result
+
+    async def start_stream_with_preset(self) -> dict:
+        """Prepara el perfil de stream y arranca el preview en una operación."""
+        preset = await self.apply_video_preset("stream")
+        stream = await self.start_stream()
+        if isinstance(stream, dict):
+            stream["preset"] = preset
+            stream["connection_established"] = preset["connection_established"]
+            stream["connection_attempts"] = preset["connection_attempts"]
+        return stream
 
     async def stop_stream(self):
         result = await super().stop_stream()

@@ -101,6 +101,10 @@ class PantographWorker:
         return self._calibration
 
     @property
+    def source(self) -> WorkerSource:
+        return self._source
+
+    @property
     def store(self) -> LatestFrameStore:
         return self._store
 

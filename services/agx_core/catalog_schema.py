@@ -89,6 +89,12 @@ CREATE INDEX IF NOT EXISTS idx_events_video
     ON events(video_id);
 CREATE INDEX IF NOT EXISTS idx_events_time
     ON events(utc_ns);
+
+CREATE TABLE IF NOT EXISTS pantograph_calibration (
+    camera_id TEXT PRIMARY KEY,
+    calibration_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 

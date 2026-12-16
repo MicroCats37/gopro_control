@@ -139,6 +139,78 @@ class FacadeProxyTests(unittest.TestCase):
             timeout=15.0,
         )
 
+    def test_presets_forward_without_body_and_reject_config_body(self):
+        fake = mock.AsyncMock(return_value={"ok": True, "preset": "stream"})
+
+        async def scenario():
+            async with _client() as client:
+                success = await client.post("/api/v1/cameras/cam1/presets/stream")
+                rejected = await client.post(
+                    "/api/v1/cameras/cam1/presets/recording",
+                    json={"fps": 60},
+                )
+                return success, rejected
+
+        with mock.patch.object(app_module.nx, "request", new=fake):
+            success, rejected = asyncio.run(scenario())
+
+        self.assertEqual(success.status_code, 200)
+        self.assertEqual(rejected.status_code, 400)
+        fake.assert_awaited_once_with(
+            "POST",
+            "/api/v1/cameras/cam1/presets/stream",
+            params=None,
+            json_body=None,
+            timeout=45.0,
+        )
+
+    def test_start_and_preset_routes_use_long_timeout_only(self):
+        fake = mock.AsyncMock(return_value={"ok": True})
+
+        async def scenario():
+            async with _client() as client:
+                return await asyncio.gather(
+                    client.post("/api/v1/cameras/record/start"),
+                    client.post("/api/v1/cameras/cam1/record/start"),
+                    client.post("/api/v1/cameras/cam1/stream/start"),
+                    client.post("/api/v1/cameras/cam1/presets/recording"),
+                    client.post("/api/v1/cameras/cam1/presets/recording/4k120"),
+                    client.get("/api/v1/cameras/cam1/state"),
+                    client.post("/api/v1/cameras/cam1/stream/stop"),
+                )
+
+        with mock.patch.object(app_module.nx, "request", new=fake):
+            responses = asyncio.run(scenario())
+
+        self.assertTrue(all(response.status_code == 200 for response in responses))
+        timeouts = [call.kwargs["timeout"] for call in fake.await_args_list]
+        self.assertEqual(timeouts[:5], [45.0] * 5)
+        self.assertEqual(timeouts[5:], [15.0, 15.0])
+
+    def test_preset_proxy_preserves_camera_rejection_details(self):
+        detail = {
+            "error": "preset_rejected",
+            "preset": "recording/4k120",
+            "setting": "fps",
+            "supported_options": [{"id": 8, "display_name": "NUM_30_0"}],
+        }
+
+        async def scenario():
+            with mock.patch.object(
+                app_module.nx,
+                "request",
+                new=mock.AsyncMock(side_effect=_http_error(409, detail)),
+            ):
+                async with _client() as client:
+                    return await client.post(
+                        "/api/v1/cameras/cam1/presets/recording/4k120"
+                    )
+
+        response = asyncio.run(scenario())
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["detail"], detail)
+
     def test_media_query_and_transfer_are_forwarded(self):
         fake = mock.AsyncMock(return_value={"ok": True})
 

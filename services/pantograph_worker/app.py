@@ -12,6 +12,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 from services.pantograph_worker.calibration import (
     CalibrationError,
@@ -68,6 +69,30 @@ def _source() -> WorkerSource:
     return WorkerSource.rtsp()
 
 
+class StartRequest(BaseModel):
+    """Cuerpo opcional de arranque.
+
+    ``source_file`` reemplaza el origen RTSP por un fichero local (procesar
+    un clip del catálogo). ``calibration`` lleva el ROI + eje de trabajo que
+    el operador dibujó en el frontend, para no depender de un fichero.
+    """
+
+    source_file: str | None = None
+    calibration: dict | None = None
+
+
+def _calibration_from_payload(payload: object) -> PantographCalibration:
+    """Valida una calibración enviada por la petición (schema v1)."""
+
+    try:
+        return PantographCalibration.from_dict(payload)
+    except CalibrationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"calibración no válida: {exc}",
+        ) from exc
+
+
 def _calibration(camera: object) -> PantographCalibration | None:
     """Carga la calibración de la cámara, si la tiene configurada.
 
@@ -95,8 +120,18 @@ def _calibration(camera: object) -> PantographCalibration | None:
         ) from exc
 
 
-def _worker(camera_id: str) -> PantographWorker:
-    """Devuelve (o crea) el worker de una cámara permitida."""
+def _worker(
+    camera_id: str,
+    *,
+    source_file: str | None = None,
+    calibration: PantographCalibration | None = None,
+) -> PantographWorker:
+    """Devuelve (o crea) el worker de una cámara permitida.
+
+    ``source_file`` reemplaza el origen RTSP por un fichero local (procesar
+    un clip del catálogo). Si ya existía un worker con otro origen, se para
+    y se reconstruye para que la cámara procese el clip pedido.
+    """
 
     try:
         camera = catalog().get(camera_id)
@@ -104,16 +139,22 @@ def _worker(camera_id: str) -> PantographWorker:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     worker = _workers.get(camera_id)
+    if worker is not None and source_file is not None:
+        if worker.source.kind != "file" or worker.source.path != source_file:
+            worker.stop()
+            _workers.pop(camera_id, None)
+            worker = None
+
     if worker is None:
         detector_name = os.getenv(DETECTOR_ENV, "none")
-        source = _source()
-        calibration = _calibration(camera)
+        source = WorkerSource.file(source_file) if source_file else _source()
+        loaded = calibration if calibration is not None else _calibration(camera)
 
         worker = PantographWorker(
             camera,
             source=source,
-            processor=build_processor(detector_name, calibration=calibration),
-            calibration=calibration,
+            processor=build_processor(detector_name, calibration=loaded),
+            calibration=loaded,
             report_writer=build_report_writer(
                 camera.camera_id,
                 source_kind=source.kind,
@@ -151,8 +192,15 @@ async def pantograph_status(camera_id: str) -> dict:
 
 
 @app.post("/api/v1/pantograph/{camera_id}/start")
-async def pantograph_start(camera_id: str) -> dict:
-    worker = _worker(camera_id)
+async def pantograph_start(camera_id: str, request: StartRequest | None = None) -> dict:
+    source_file = request.source_file if request else None
+    calibration = (
+        _calibration_from_payload(request.calibration)
+        if request and request.calibration is not None
+        else None
+    )
+
+    worker = _worker(camera_id, source_file=source_file, calibration=calibration)
     worker.start()
     return {
         "ok": True,

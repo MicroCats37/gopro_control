@@ -1,0 +1,24 @@
+[Unit]
+Description=Pantograph Worker (GStreamer + Kornia)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jetson
+Group=jetson
+WorkingDirectory=/home/jetson/gopro_control
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/home/jetson/.venvs/pantograph-worker/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=/etc/pantograph-worker.env
+ExecStart=/home/jetson/.venvs/pantograph-worker/bin/python -m services.pantograph_worker
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

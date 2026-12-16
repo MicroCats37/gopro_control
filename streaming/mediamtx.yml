@@ -37,9 +37,6 @@ webrtcAddress: :8889
 webrtcLocalUDPAddress: :8189
 webrtcLocalTCPAddress: :8189
 
-webrtcAdditionalHosts:
-  - 192.168.18.17
-
 # Grabacion continua del stream publicado, independiente de la grabacion nativa de la GoPro.
 # Los segmentos se conservan indefinidamente bajo el almacenamiento central de la AGX.
 # MediaMTX exige que "recordPath" contenga el marcador "%path"

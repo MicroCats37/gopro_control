@@ -77,17 +77,41 @@ class PantographWorkerClient:
     async def status(self, camera_id: str) -> dict:
         return await self._request("GET", f"/api/v1/pantograph/{camera_id}/status")
 
-    async def start(self, camera_id: str) -> dict:
-        return await self._request("POST", f"/api/v1/pantograph/{camera_id}/start")
+    async def start(
+        self,
+        camera_id: str,
+        *,
+        source_file: str | None = None,
+        calibration: dict | None = None,
+    ) -> dict:
+        body: dict | None = None
+        if source_file is not None or calibration is not None:
+            body = {}
+            if source_file is not None:
+                body["source_file"] = source_file
+            if calibration is not None:
+                body["calibration"] = calibration
+
+        return await self._request(
+            "POST",
+            f"/api/v1/pantograph/{camera_id}/start",
+            json=body,
+        )
 
     async def stop(self, camera_id: str) -> dict:
         return await self._request("POST", f"/api/v1/pantograph/{camera_id}/stop")
 
-    async def _request(self, method: str, path: str) -> dict:
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict | None = None,
+    ) -> dict:
         url = f"{self._base_url}{path}"
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
-                response = await client.request(method, url)
+                response = await client.request(method, url, json=json)
                 response.raise_for_status()
                 payload = response.json()
         except httpx.HTTPStatusError as exc:

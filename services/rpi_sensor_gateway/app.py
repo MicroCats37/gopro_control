@@ -57,7 +57,7 @@ from .config import (
 from .sensors.icm20948 import Icm20948Sensor
 from .sensors.neo_m8p import NeoM8PSensor
 from .sensors.zed_f9r import ZedF9RSensor
-from .storage.sqlite_store import SqliteStore
+from .storage.sqlite_store import SqliteStore, StorageWriteBlocked
 from .telemetry.clock import ClockSyncMonitor
 from .telemetry.position import MAX_FIX_AGE_S, build_position
 from .telemetry.schema import (
@@ -70,6 +70,10 @@ from .telemetry.schema import (
 __all__ = ["app", "create_app", "main"]
 
 LOGGER = logging.getLogger("rpi_sensor_gateway")
+
+#: Separación mínima entre avisos de "escritura bloqueada" mientras el disco
+#: sigue crítico: el lazo publica a 10 Hz y un aviso por muestra sería spam.
+_WRITE_BLOCK_LOG_INTERVAL_S = 60.0
 
 # Los candidatos de puerto del GNSS de respaldo y de bus I2C del ICM-20948
 # viven en ``config`` para que la Raspberry y la AGX usen las mismas listas.
@@ -132,6 +136,8 @@ class SensorGateway:
         #: Último UTC emitido. Evita que una actualización de NAV-PVT con
         #: latencia variable haga retroceder el instante de una muestra.
         self._last_utc_ns: Optional[int] = None
+        #: Instante (monotónico) del último aviso de escritura bloqueada.
+        self._write_block_logged_at: Optional[float] = None
 
     # ------------------------------------------------------------------
     # Ciclo de vida
@@ -348,12 +354,20 @@ class SensorGateway:
                     payload=sample,
                     delivered=False,
                 )
+            except StorageWriteBlocked as exc:
+                # Rechazo esperado por disco crítico: sin traceback por
+                # muestra, se cuenta el error y el lazo sigue vivo.
+                self._log_write_blocked(exc)
+                self.store_errors += 1
+                self.published += 1
+                return
             except Exception:
                 LOGGER.exception("no se pudo guardar la muestra")
                 self.store_errors += 1
                 self.published += 1
                 return
 
+            self._write_block_logged_at = None
             self.published += 1
 
             if not self._subscribers:
@@ -365,6 +379,15 @@ class SensorGateway:
                     self.store.mark_delivered([record_id])
                 except Exception:
                     LOGGER.exception("no se pudo marcar la muestra como entregada")
+
+    def _log_write_blocked(self, exc: Exception) -> None:
+        """Avisa del bloqueo de escritura sin volcar un traceback por muestra."""
+
+        now = time.monotonic()
+        last = self._write_block_logged_at
+        if last is None or (now - last) >= _WRITE_BLOCK_LOG_INTERVAL_S:
+            self._write_block_logged_at = now
+            LOGGER.warning("escritura bloqueada por disco crítico: %s", exc)
 
     async def _broadcast(
         self, sample: Dict[str, Any], delivery_mode: str = "live"
@@ -470,6 +493,7 @@ class SensorGateway:
             "disk_free_percent": store["disk_free_percent"],
             "disk_full_risk": store["disk_full_risk"],
             "cleanup_active": store["cleanup_active"],
+            "writes_blocked": store["writes_blocked"],
             "pending_records": store["pending"],
             "service": "rpi-sensor-gateway",
             "version": "0.1.0",

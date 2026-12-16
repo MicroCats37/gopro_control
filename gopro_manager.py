@@ -5,7 +5,7 @@ import re
 import shutil
 import time
 import httpx
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from urllib.parse import quote
@@ -72,6 +72,32 @@ MEDIA_PATH_PATTERN = re.compile(r"^[A-Za-z0-9._\-/]+$")
 # Base de la API Core en la AGX. La NX solo la usa para transferir
 # media; no debe convertirse en un almacén de vídeo.
 DEFAULT_AGX_CORE_BASE = "http://10.42.0.1:8000"
+
+
+class PresetRejectedError(RuntimeError):
+    """Error de un preset que conserva la evidencia devuelta por la GoPro."""
+
+    def __init__(
+        self,
+        preset: str,
+        setting: str,
+        *,
+        supported_options: list | None = None,
+        reason: str | None = None,
+    ):
+        self.detail = {
+            "error": "preset_rejected",
+            "preset": preset,
+            "setting": setting,
+        }
+        if supported_options is not None:
+            self.detail["supported_options"] = supported_options
+        if reason:
+            self.detail["reason"] = reason
+        message = f'Preset "{preset}" rechazado para {setting}'
+        if reason:
+            message = f"{message}: {reason}"
+        super().__init__(message)
 
 
 def _raw_setting_name(value):
@@ -443,6 +469,8 @@ class GoProManager:
         hypersmooth: str,
         gps: bool,
         only: set[str] | None = None,
+        write_order: tuple[str, ...] | None = None,
+        preset_name: str | None = None,
     ):
         """Aplica la configuración de video en la GoPro.
 
@@ -561,115 +589,69 @@ class GoProManager:
 
             resultados = {}
 
-            # =================================================
-            # RESOLUCIÓN
-            # =================================================
-
-            if _applies("resolution"):
-
-                response = (
-                    await self.gopro.http_setting.video_resolution.set(
-                        resolutions[resolution]
-                    )
-                )
-
-                resultados["resolution"] = str(response.status)
-
+            async def write_setting(field, label, setter, value):
+                response = await setter(value)
+                resultados[field] = str(response.status)
                 if not response.ok:
-                    raise RuntimeError(
-                        f"Error configurando resolución: {response.status}"
+                    data = getattr(response, "data", None)
+                    if hasattr(data, "model_dump"):
+                        data = data.model_dump()
+                    supported_options = (
+                        data.get("supported_options")
+                        if isinstance(data, dict)
+                        else None
                     )
-
+                    if preset_name:
+                        raise PresetRejectedError(
+                            preset_name,
+                            field,
+                            supported_options=supported_options,
+                        )
+                    raise RuntimeError(
+                        f"Error configurando {label}: {response.status}"
+                    )
                 await asyncio.sleep(0.5)
 
-            # =================================================
-            # FPS
-            # =================================================
-
-            if _applies("fps"):
-
-                response = (
-                    await self.gopro.http_setting.frames_per_second.set(
-                        frame_rates[fps]
-                    )
-                )
-
-                resultados["fps"] = str(response.status)
-
-                if not response.ok:
-                    raise RuntimeError(
-                        f"Error configurando FPS: {response.status}. "
-                        "La combinación resolución/FPS puede no ser válida."
-                    )
-
-                await asyncio.sleep(0.5)
-
-            # =================================================
-            # LENTE
-            # =================================================
-
-            if _applies("lens"):
-
-                response = (
-                    await self.gopro.http_setting.video_lens.set(
-                        lenses[lens]
-                    )
-                )
-
-                resultados["lens"] = str(response.status)
-
-                if not response.ok:
-                    raise RuntimeError(
-                        f"Error configurando lente: {response.status}"
-                    )
-
-                await asyncio.sleep(0.5)
-
-            # =================================================
-            # HYPERSMOOTH
-            # =================================================
-
-            if _applies("hypersmooth"):
-
-                response = (
-                    await self.gopro.http_setting.hypersmooth.set(
-                        hypersmooth_modes[hypersmooth]
-                    )
-                )
-
-                resultados["hypersmooth"] = str(response.status)
-
-                if not response.ok:
-                    raise RuntimeError(
-                        f"Error configurando HyperSmooth: {response.status}"
-                    )
-
-                await asyncio.sleep(0.5)
-
-            # =================================================
-            # GPS
-            # =================================================
-
-            if _applies("gps"):
-
-                gps_value = (
-                    Gps.ON
-                    if gps
-                    else Gps.OFF
-                )
-
-                response = (
-                    await self.gopro.http_setting.gps.set(
-                        gps_value
-                    )
-                )
-
-                resultados["gps"] = str(response.status)
-
-                if not response.ok:
-                    raise RuntimeError(
-                        f"Error configurando GPS: {response.status}"
-                    )
+            operations = {
+                "resolution": lambda: write_setting(
+                    "resolution",
+                    "resolución",
+                    self.gopro.http_setting.video_resolution.set,
+                    resolutions[resolution],
+                ),
+                "fps": lambda: write_setting(
+                    "fps",
+                    "FPS",
+                    self.gopro.http_setting.frames_per_second.set,
+                    frame_rates[fps],
+                ),
+                "lens": lambda: write_setting(
+                    "lens",
+                    "lente",
+                    self.gopro.http_setting.video_lens.set,
+                    lenses[lens],
+                ),
+                "hypersmooth": lambda: write_setting(
+                    "hypersmooth",
+                    "HyperSmooth",
+                    self.gopro.http_setting.hypersmooth.set,
+                    hypersmooth_modes[hypersmooth],
+                ),
+                "gps": lambda: write_setting(
+                    "gps",
+                    "GPS",
+                    self.gopro.http_setting.gps.set,
+                    Gps.ON if gps else Gps.OFF,
+                ),
+            }
+            order = write_order or (
+                "resolution", "fps", "lens", "hypersmooth", "gps"
+            )
+            if set(order) != set(operations) or len(order) != len(operations):
+                raise ValueError("Orden de escritura de video inválido")
+            for field in order:
+                if _applies(field):
+                    await operations[field]()
 
             # Configuración almacenada localmente
             self.video_config = {
@@ -860,7 +842,13 @@ class GoProManager:
             "status": (config or {}).get("status"),
         }
 
-    async def apply_video_settings(self, updates: dict) -> dict:
+    async def apply_video_settings(
+        self,
+        updates: dict,
+        *,
+        write_order: tuple[str, ...] | None = None,
+        preset_name: str | None = None,
+    ) -> dict:
         """Aplica un cambio parcial de configuración de video.
 
         Los campos ausentes se heredan del estado real de la cámara.
@@ -914,6 +902,8 @@ class GoProManager:
                 hypersmooth=merged["hypersmooth"],
                 gps=merged["gps"],
                 only=changed,
+                write_order=write_order,
+                preset_name=preset_name,
             )
 
             results = outcome.get("results") or {}
@@ -961,10 +951,239 @@ class GoProManager:
             "mismatches": mismatches,
             "results": results,
         }
+
+    async def get_runtime_camera_info(self) -> dict:
+        """Lee la identidad real del dispositivo, sin confiar en config local."""
+
+        async with self.lock:
+            self._check_connection()
+            response = await self.gopro.http_command.get_camera_info()
+            if not response.ok or response.data is None:
+                raise RuntimeError(
+                    f"No se pudo identificar la GoPro: {response.status}"
+                )
+            data = response.data
+            if hasattr(data, "model_dump"):
+                data = data.model_dump()
+            if not isinstance(data, dict):
+                raise RuntimeError("La GoPro devolvió una identidad inválida")
+            return {
+                key: data.get(key)
+                for key in ("model_name", "model_number", "firmware_version", "serial_number")
+            }
+
+    async def apply_video_preset(self, preset: str) -> dict:
+        """Aplica un preset fijo reutilizando la ruta de settings validada."""
+
+        presets = {
+            "stream": {"resolution": "1080", "fps": 30},
+            "recording": {"resolution": "2.7k", "fps": 120},
+            "recording/4k120": {"resolution": "4k", "fps": 120},
+        }
+        target = presets.get(preset)
+        if target is None:
+            raise ValueError(
+                f'Preset desconocido: "{preset}". '
+                f"Disponibles: {', '.join(presets)}"
+            )
+
+        updates = dict(target)
+        # Wide ya está respaldado por el enum y el mapeo de configure_video.
+        if hasattr(VideoLens, "WIDE") and "wide" in self.SUPPORTED_LENSES:
+            updates["lens"] = "wide"
+
+        result = await self.apply_video_settings(
+            updates,
+            write_order=("fps", "resolution", "lens", "hypersmooth", "gps"),
+            preset_name=preset,
+        )
+        if result["mismatches"]:
+            raise PresetRejectedError(
+                preset,
+                "video",
+                reason="la GoPro no confirmó los valores solicitados",
+            )
+
+        return {
+            **result,
+            "preset": preset,
+            "target": self._display_video_settings(updates),
+            "notes": (
+                [
+                    "El preview USB/MediaMTX sigue siendo independiente "
+                    "(actualmente 720p); este preset solo cambia el modo "
+                    "de video/grabación."
+                ]
+                if preset == "stream"
+                else []
+            ),
+        }
             
     # =========================================================
     # RECONEXIÓN INTERNA DEL CANAL DE CONTROL GOPRO
     # =========================================================
+    async def ensure_clock(self, max_skew_seconds: float = 60.0) -> dict:
+        """Comprueba el reloj de la GoPro y lo corrige si se ha desviado.
+
+        La GoPro sella con su propio reloj los ficheros que escribe. Sin
+        batería su RTC se queda atrás y el material nuevo aparece con una
+        fecha antigua, lo que lo hace imposible de encontrar.
+
+        El servicio lo comprueba de forma periódica: no basta con ajustarlo
+        al conectar, porque la cámara puede perder la hora después (apagada,
+        sin batería, o con el reloj reiniciado).
+
+        Devuelve el desfase encontrado y si se corrigió.
+        """
+
+        if self.gopro is None or not self.gopro.is_open:
+            return {"ok": False, "reason": "not_connected"}
+
+        # Mientras la cámara graba no se le pregunta nada: la GoPro contesta
+        # muy despacio al control USB durante la grabación y la comprobación
+        # expiraría sin aportar nada. Su reloj tampoco se desvía mientras
+        # recibe alimentación.
+        if self.recording:
+            return {"ok": False, "reason": "recording"}
+
+        host_utc = datetime.now(timezone.utc)
+        camera_utc = await self._read_camera_clock()
+
+        if camera_utc is None:
+            return {"ok": False, "reason": "unreadable"}
+
+        skew = (host_utc - camera_utc).total_seconds()
+
+        if abs(skew) <= max_skew_seconds:
+            return {
+                "ok": True,
+                "synced": False,
+                "skew_s": round(skew, 3),
+                "camera_utc": camera_utc.isoformat(),
+                "host_utc": host_utc.isoformat(),
+            }
+
+        try:
+            response = await self.gopro.http_command.set_date_time(
+                date_time=host_utc,
+                tz_offset=0,
+                is_dst=False,
+            )
+        except Exception as error:
+            print(
+                "[GoPro] Aviso: no se pudo sincronizar el reloj de la cámara:",
+                repr(error),
+            )
+            return {
+                "ok": False,
+                "reason": type(error).__name__,
+                "skew_s": round(skew, 3),
+            }
+
+        ok = bool(response.ok)
+
+        print(
+            f"[GoPro] Reloj de la cámara corregido: desfase de {round(skew)} s",
+            f"-> {host_utc.isoformat()}" if ok else "(la cámara no lo aceptó)",
+        )
+
+        return {
+            "ok": ok,
+            "synced": ok,
+            "skew_s": round(skew, 3),
+            "camera_utc": camera_utc.isoformat(),
+            "host_utc": host_utc.isoformat(),
+            "message": (
+                "reloj sincronizado" if ok else "la cámara no aceptó la hora"
+            ),
+        }
+
+    async def _read_camera_clock(self) -> datetime | None:
+        """Lee el reloj de la GoPro y lo devuelve en UTC, o None si falla."""
+
+        try:
+            response = await self.gopro.http_command.get_date_time()
+        except Exception:
+            return None
+
+        data = getattr(response, "data", None)
+
+        if isinstance(data, datetime):
+            return data if data.tzinfo else data.replace(tzinfo=timezone.utc)
+
+        if isinstance(data, dict):
+            return self._parse_camera_clock(data)
+
+        return None
+
+    @staticmethod
+    def _parse_camera_clock(data: dict) -> datetime | None:
+        """Interpreta el reloj que devuelve la GoPro.
+
+        La GoPro contesta ``{"date": "2026_12_7", "time": "17_46_44",
+        "tzone": 0, "dst": 0}``: la hora local de la cámara más su
+        desfase horario.
+        """
+
+        try:
+            year, month, day = (
+                int(part) for part in str(data.get("date", "")).split("_")
+            )
+            hour, minute, second = (
+                int(part) for part in str(data.get("time", "")).split("_")
+            )
+        except (TypeError, ValueError):
+            return None
+
+        tzone = int(data.get("tzone") or 0)
+        dst = int(data.get("dst") or 0)
+
+        local = datetime(
+            year, month, day, hour, minute, second, tzinfo=timezone.utc
+        )
+
+        # La hora local de la cámara menos su desfase horario da el UTC.
+        return local - timedelta(hours=tzone + dst)
+
+    async def _sync_camera_clock(self) -> bool:
+        """Pone el reloj de la GoPro a la hora del host.
+
+        La GoPro sella con su propio reloj los ficheros que escribe a la
+        tarjeta. Sin batería el RTC se queda atrás y los ficheros nuevos
+        aparecen con una fecha antigua, lo que hace imposible encontrar el
+        material recién grabado.
+
+        La llamada es tolerante a fallo: si la cámara no acepta el comando,
+        el resto del control sigue funcionando igual.
+        """
+
+        if self.gopro is None:
+            return False
+
+        now = datetime.now(timezone.utc)
+
+        try:
+            response = await self.gopro.http_command.set_date_time(
+                date_time=now,
+                tz_offset=0,
+                is_dst=False,
+            )
+        except Exception as error:
+            print(
+                "[GoPro] Aviso: no se pudo sincronizar el reloj de la cámara:",
+                repr(error),
+            )
+            return False
+
+        ok = bool(response.ok)
+
+        print(
+            "[GoPro] Reloj de la cámara",
+            f"sincronizado a {now.isoformat()}" if ok else "no sincronizado",
+        )
+
+        return ok
+
     async def _reconnect_control_unlocked(self):
         """
         Cierra y vuelve a abrir la sesión WiredGoPro.
@@ -1025,6 +1244,9 @@ class GoProManager:
         self.camera_ip = str(
             self.gopro.ip_address
         )
+
+        # Una sesión nueva arranca con el reloj que la cámara tenía guardado.
+        await self._sync_camera_clock()
 
         # Una sesión recién creada no debe considerarse grabando
         # hasta que nosotros abramos nuevamente el shutter.
@@ -2111,13 +2333,23 @@ class GoProManager:
     # =====================================================
 
     async def list_media_items(self, media_type: str = "all") -> dict:
-        """Listado de media de la cámara, normalizado."""
+        """Listado de media utilizable de la cámara, normalizado.
+
+        La HERO10 puede dejar un MP4 de 0 bytes como marcador mientras cierra
+        una grabación. No es transferible ni debe presentarse como el último
+        video disponible.
+        """
 
         result = await self.list_media(media_type=media_type)
 
         items = [
             self._normalize_media_item(item)
             for item in (result.get("files") or [])
+        ]
+        items = [
+            item
+            for item in items
+            if item["type"] != "video" or item["size_bytes"] > 0
         ]
 
         return {
@@ -2138,11 +2370,15 @@ class GoProManager:
         self,
         media_type: str = "video",
     ) -> dict:
-        """Último archivo de media de la cámara, normalizado."""
+        """Último archivo de media terminado y normalizado."""
 
-        latest = await self.get_latest_media(media_type=media_type)
+        result = await self.list_media_items(media_type=media_type)
+        items = result["items"]
 
-        item = self._normalize_media_item(latest)
+        if not items:
+            raise RuntimeError("La cámara no tiene archivos de media terminados")
+
+        item = items[0]
 
         return {
             "ok": True,
@@ -3259,4 +3495,3 @@ class GoProManager:
         # Dejamos tiempo al firmware de la GoPro para completar
         # el cambio de estado antes de enviar otro comando.
         await asyncio.sleep(0.75)
-            

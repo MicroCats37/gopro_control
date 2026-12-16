@@ -30,6 +30,7 @@ class FakeWorkerClient:
 
     def __init__(self, *, failing: bool = False, missing: bool = False) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.start_requests: list[tuple[str, str | None, dict | None]] = []
         self.failing = failing
         self.missing = missing
 
@@ -53,8 +54,15 @@ class FakeWorkerClient:
             "angle_state": "unavailable",
         }
 
-    async def start(self, camera_id: str) -> dict:
+    async def start(
+        self,
+        camera_id: str,
+        *,
+        source_file: str | None = None,
+        calibration: dict | None = None,
+    ) -> dict:
         self.calls.append(("start", camera_id))
+        self.start_requests.append((camera_id, source_file, calibration))
         self._check()
         return {"ok": True, "camera_id": camera_id, "running": True}
 
@@ -82,6 +90,9 @@ class PantographApiTests(unittest.TestCase):
         self._previous_env = os.environ.get("PANTOGRAPH_CAMERAS_FILE")
         os.environ["PANTOGRAPH_CAMERAS_FILE"] = str(catalog)
 
+        self._previous_db = os.environ.get("AGX_MEDIA_CATALOG_DB")
+        os.environ["AGX_MEDIA_CATALOG_DB"] = str(Path(self._folder.name) / "catalog.db")
+
         self._previous_factory = app_module._pantograph_worker_client
         self.worker = FakeWorkerClient()
         app_module._pantograph_worker_client = lambda: self.worker
@@ -93,6 +104,11 @@ class PantographApiTests(unittest.TestCase):
             os.environ.pop("PANTOGRAPH_CAMERAS_FILE", None)
         else:
             os.environ["PANTOGRAPH_CAMERAS_FILE"] = self._previous_env
+
+        if self._previous_db is None:
+            os.environ.pop("AGX_MEDIA_CATALOG_DB", None)
+        else:
+            os.environ["AGX_MEDIA_CATALOG_DB"] = self._previous_db
 
         self._folder.cleanup()
 
@@ -109,10 +125,17 @@ class PantographApiTests(unittest.TestCase):
 
         return asyncio.run(run())
 
-    def _post(self, path: str):
+    def _post(self, path: str, payload: dict | None = None):
         async def run():
             async with self._client() as client:
-                return await client.post(path)
+                return await client.post(path, json=payload)
+
+        return asyncio.run(run())
+
+    def _put(self, path: str, payload: dict):
+        async def run():
+            async with self._client() as client:
+                return await client.put(path, json=payload)
 
         return asyncio.run(run())
 
@@ -173,6 +196,51 @@ class PantographApiTests(unittest.TestCase):
         response = self._get("/api/v1/pantograph/cam1/status")
 
         self.assertEqual(response.status_code, 404)
+
+    def test_start_without_a_body_stays_without_a_source(self):
+        response = self._post("/api/v1/pantograph/cam1/start")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.worker.start_requests, [("cam1", None, None)])
+
+    def test_start_forwards_the_source_file_to_the_worker(self):
+        response = self._post(
+            "/api/v1/pantograph/cam1/start",
+            {"source_file": "/data/gopro/cam1/GX021085.MP4"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        camera_id, source_file, _ = self.worker.start_requests[-1]
+        self.assertEqual((camera_id, source_file), ("cam1", "/data/gopro/cam1/GX021085.MP4"))
+
+    def test_calibration_starts_missing_and_is_stored(self):
+        empty = self._get("/api/v1/pantograph/cam1/calibration")
+        self.assertEqual(empty.status_code, 200)
+        self.assertIsNone(empty.json()["calibration"])
+
+        payload = {
+            "schema_version": 1,
+            "roi": {"x": 0.1, "y": 0.1, "width": 0.8, "height": 0.8},
+            "work_axis": {
+                "start": {"x": 0.2, "y": 0.5},
+                "end": {"x": 0.8, "y": 0.5},
+                "span_mm": 600,
+            },
+        }
+        saved = self._put("/api/v1/pantograph/cam1/calibration", payload)
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.json()["calibration"]["camera_id"], "cam1")
+
+        reloaded = self._get("/api/v1/pantograph/cam1/calibration")
+        self.assertEqual(reloaded.json()["calibration"]["roi"]["x"], 0.1)
+
+    def test_calibration_rejects_an_invalid_payload(self):
+        bad = self._put(
+            "/api/v1/pantograph/cam1/calibration",
+            {"schema_version": 1, "roi": {"x": 5.0, "y": 0, "width": 1, "height": 1}},
+        )
+
+        self.assertEqual(bad.status_code, 422)
 
 
 if __name__ == "__main__":
