@@ -9,6 +9,7 @@ instalado.
 from __future__ import annotations
 
 import os
+import subprocess
 import time
 from dataclasses import dataclass
 from typing import Callable, Iterator
@@ -112,27 +113,61 @@ def build_rtsp_pipeline(
     )
 
 
+def _probe_video_codec(path: str) -> str:
+    """Codec del vídeo (``h264`` o ``hevc``) con ``ffprobe``.
+
+    Los nativos de la GoPro son HEVC y las capturas de stream H.264; el
+    pipeline necesita el parser correcto para cada uno. Un fallo del probe
+    (sin ffprobe, fichero ilegible) se trata como H.264.
+    """
+
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "h264"
+
+    if result.stdout.strip().lower() in ("hevc", "h265"):
+        return "hevc"
+
+    return "h264"
+
+
 def build_file_pipeline(
     path: str,
     *,
     width: int = 1280,
     height: int = 720,
-    decoder: str = SOFTWARE_DECODER,
     output_format: str | None = None,
 ) -> str:
     """Pipeline de fichero local -> decodificado -> ``appsink`` en RGB.
 
-    Es el modo de prueba: el mismo contrato que el RTSP pero con un
-    decodificador de software, para poder ejercitar el worker sin cámara.
+    Detecta el codec (H.264 o HEVC) y escala al tamaño pedido. Usa el
+    decodificador de software, para no depender del hardware de la AGX.
     """
 
     selected_format = output_format or _output_format()
+    if _probe_video_codec(path) == "hevc":
+        parse_decode = "h265parse ! avdec_h265"
+    else:
+        parse_decode = "h264parse ! avdec_h264"
 
     return (
         f'filesrc location="{quote_pipeline_value(path)}" ! '
-        "qtdemux ! h264parse ! "
-        f"{decoder} ! "
-        f"{_convert_chain(decoder)}"
+        "qtdemux ! "
+        f"{parse_decode} ! "
+        "videoconvert ! videoscale ! "
         f"video/x-raw,format={selected_format},width={int(width)},height={int(height)} ! "
         "appsink name=sink emit-signals=false sync=false max-buffers=1 drop=true"
     )
@@ -169,12 +204,10 @@ def _caps_geometry(caps, channels: int) -> tuple[int, int, int]:
     stride = 0
 
     if caps is not None:
-        try:
-            structures = caps.get_structures()
-        except AttributeError:  # pragma: no cover - defensivo
-            structures = []
-
-        for structure in structures:
+        # ``Gst.Caps`` de PyGObject expone ``get_size``/``get_structure``,
+        # no ``get_structures``: iteramos por índice.
+        for index in range(caps.get_size()):
+            structure = caps.get_structure(index)
             width = structure.get_value("width") or width
             height = structure.get_value("height") or height
             stride = structure.get_value("stride") or stride
