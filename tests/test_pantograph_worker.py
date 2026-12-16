@@ -352,6 +352,26 @@ class MjpegTests(unittest.TestCase):
         self.assertEqual(len(chunks), 1)
         self.assertIn(b"tarde", chunks[0])
 
+    def test_stream_repeats_the_last_frame_when_processing_has_finished(self):
+        store = LatestFrameStore()
+        store.publish(b"ultima")
+
+        async def drain():
+            return [
+                chunk
+                async for chunk in multipart_stream(
+                    store,
+                    poll_interval=0.001,
+                    repeat_interval=0.005,
+                    max_frames=2,
+                )
+            ]
+
+        chunks = asyncio.run(drain())
+
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(all(b"ultima" in chunk for chunk in chunks))
+
 
 class CatalogTests(unittest.TestCase):
     def _payload(self) -> dict:

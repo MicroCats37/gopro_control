@@ -41,6 +41,7 @@ async def multipart_stream(
     *,
     boundary: str = DEFAULT_BOUNDARY,
     poll_interval: float = 0.05,
+    repeat_interval: float = 1.0,
     max_frames: int | None = None,
 ) -> AsyncIterator[bytes]:
     """Emite las imágenes nuevas del almacén como flujo multipart.
@@ -52,15 +53,26 @@ async def multipart_stream(
 
     emitted = 0
     last_sequence = -1
+    last_emitted_at = 0.0
+    loop = asyncio.get_running_loop()
 
     while max_frames is None or emitted < max_frames:
         snapshot = store.snapshot()
 
-        if snapshot is None or snapshot.sequence == last_sequence:
+        if snapshot is None:
+            await asyncio.sleep(poll_interval)
+            continue
+
+        now = loop.time()
+        if (
+            snapshot.sequence == last_sequence
+            and now - last_emitted_at < repeat_interval
+        ):
             await asyncio.sleep(poll_interval)
             continue
 
         last_sequence = snapshot.sequence
+        last_emitted_at = now
         emitted += 1
         yield build_multipart_part(
             snapshot.payload,
