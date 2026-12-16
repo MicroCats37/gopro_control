@@ -146,7 +146,9 @@ def _draw_marker(
     color_tensor = torch.tensor(color, dtype=image.dtype, device=image.device).view(3, 1, 1)
     blended = region * (1.0 - mask) + color_tensor * mask
 
-    return torch.cat([image[:, :y0, :], blended, image[:, y1:, :]], dim=1)
+    result = image.clone()
+    result[:, y0:y1, x0:x1] = blended
+    return result
 
 
 def _draw_rect_outline(
