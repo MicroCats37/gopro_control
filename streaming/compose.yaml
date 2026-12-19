@@ -62,3 +62,7 @@ services:
       - /home/jetson/gopro_media/cam1/stream:/recordings/gopro_cam1
       - /home/jetson/gopro_media/cam2/stream:/recordings/gopro_cam2
       - /home/jetson/gopro_media/cam3/stream:/recordings/gopro_cam3
+
+      # reCamera: el servicio publica en el path "recam1" y el segmento cae en
+      # /home/jetson/gopro_media/recam1/stream/ (mismo layout que camN).
+      - /home/jetson/gopro_media/recam1/stream:/recordings/recam1

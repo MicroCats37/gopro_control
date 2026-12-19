@@ -67,3 +67,8 @@ paths:
 
   gopro_cam3:
     source: publisher
+
+  # Fuente externa reCamera (servicio recamera_service). El path coincide con
+  # el source_id del catálogo para que el indexador lo catalogue por camera_id.
+  recam1:
+    source: publisher
