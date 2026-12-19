@@ -105,7 +105,7 @@ def build_rtsp_pipeline(
         f'rtspsrc location="{quote_pipeline_value(camera.rtsp_url)}" '
         "protocols=tcp "
         f"latency={int(latency_ms)} ! "
-        "rtph264deparse ! h264parse ! "
+        "rtph264depay ! h264parse ! "
         f"{selected_decoder} ! "
         f"{_convert_chain(selected_decoder)}"
         f"video/x-raw,format={selected_format},width={camera.width},height={camera.height} ! "
