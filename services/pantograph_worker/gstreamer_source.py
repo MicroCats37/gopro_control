@@ -23,10 +23,15 @@ OUTPUT_FORMAT_ENV = "PANTOGRAPH_OUTPUT_FORMAT"
 
 DEFAULT_LATENCY_MS = 200
 PULL_TIMEOUT_MS = 200
+STALL_TIMEOUT_S = 10.0
 
 
 class GstUnavailableError(RuntimeError):
     """GStreamer (PyGObject) no está disponible en este entorno."""
+
+
+class GstPipelineError(RuntimeError):
+    """El pipeline falló (ERROR/EOS del bus) o se quedó sin fotogramas."""
 
 
 @dataclass(frozen=True)
@@ -232,12 +237,18 @@ class GstFrameReader:
         *,
         pull_timeout_ms: int = PULL_TIMEOUT_MS,
         on_state: Callable[[str], None] | None = None,
+        stall_timeout_s: float = STALL_TIMEOUT_S,
     ) -> None:
         self._pipeline_description = pipeline_description
         self._pull_timeout_ms = pull_timeout_ms
         self._on_state = on_state
+        self._stall_timeout_s = stall_timeout_s
         self._pipeline = None
         self._sink = None
+        self._bus = None
+        self._pipeline_error: str | None = None
+        self._last_frame_at: float | None = None
+        self._connected_at: float | None = None
 
     def connect(self) -> None:
         """Construye el pipeline y lo deja en PLAYING."""
@@ -251,6 +262,10 @@ class GstFrameReader:
                 "el pipeline no expone un appsink llamado 'sink'"
             )
 
+        self._bus = self._pipeline.get_bus()
+        self._pipeline_error = None
+        self._last_frame_at = None
+        self._connected_at = time.monotonic()
         self._pipeline.set_state(gst.State.PLAYING)
         self._notify("connecting")
 
@@ -266,23 +281,39 @@ class GstFrameReader:
         finally:
             self._pipeline = None
             self._sink = None
+            self._bus = None
             self._notify("stopped")
 
     def read_frame(self) -> VideoFrame | None:
-        """Devuelve el siguiente fotograma o ``None`` si no llegó nada."""
+        """Devuelve el siguiente fotograma o ``None`` si no llegó nada.
+
+        Un error del pipeline (mensaje ERROR/EOS del bus) o un silencio
+        prolongado se elevan como ``GstPipelineError`` en vez de quedar
+        ocultos en un ``None`` perpetuo.
+        """
 
         if self._sink is None:
             raise GstUnavailableError("el reader no está conectado")
 
+        gst = _import_gst()
+        self._drain_bus(gst)
+
+        if self._pipeline_error is not None:
+            raise GstPipelineError(self._pipeline_error)
+
         sample = self._sink.emit("try-pull-sample", self._pull_timeout_ms * 1_000_000)
         if sample is None:
+            if self._stalled(time.monotonic()):
+                self._pipeline_error = f"sin fotogramas en {self._stall_timeout_s:.0f} s"
+                raise GstPipelineError(self._pipeline_error)
             return None
+
+        self._last_frame_at = time.monotonic()
 
         buffer_ = sample.get_buffer()
         if buffer_ is None:
             return None
 
-        gst = _import_gst()
         caps = sample.get_caps()
         width, height, stride = _caps_geometry(caps, channels=3)
         data = buffer_.extract_dup(0, buffer_.get_size())
@@ -301,6 +332,40 @@ class GstFrameReader:
             stride=stride,
             timestamp_ns=timestamp_ns,
         )
+
+    def _drain_bus(self, gst) -> None:
+        """Saca los mensajes ERROR/EOS del bus y los deja como error."""
+
+        if self._bus is None:
+            return
+
+        message = self._bus.timed_pop_filtered(
+            0, gst.MessageType.ERROR | gst.MessageType.EOS
+        )
+        if message is None:
+            return
+
+        if message.type == gst.MessageType.ERROR:
+            try:
+                error, _debug = message.parse_error()
+                self._pipeline_error = getattr(error, "message", None) or str(error)
+            except Exception:  # noqa: BLE001 - el detalle no rompe la lectura
+                self._pipeline_error = "error del pipeline"
+        elif message.type == gst.MessageType.EOS:
+            self._pipeline_error = "fin del stream (EOS)"
+
+    def _stalled(self, now: float) -> bool:
+        """Verdadero si no llegó un fotograma dentro del margen."""
+
+        if self._stall_timeout_s <= 0:
+            return False
+
+        reference = (
+            self._last_frame_at
+            if self._last_frame_at is not None
+            else self._connected_at
+        )
+        return reference is not None and now - reference > self._stall_timeout_s
 
     def frames(self) -> Iterator[VideoFrame]:
         """Itera fotogramas hasta que el pipeline se detiene."""

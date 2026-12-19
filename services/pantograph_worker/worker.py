@@ -270,12 +270,15 @@ class PantographWorker:
                 reader = self._reader_factory(self._camera)
                 self._status.set_source_state("connecting")
                 reader.connect()
-                self._status.set_source_state("streaming")
                 attempt = 0
+                first_frame = True
 
                 for frame in reader.frames():
                     if self._stop_event.is_set():
                         break
+                    if first_frame:
+                        self._status.set_source_state("streaming")
+                        first_frame = False
                     try:
                         self.process_frame(frame)
                     except Exception as exc:  # noqa: BLE001 - el bucle no muere

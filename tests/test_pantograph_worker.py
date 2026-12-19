@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from services.pantograph_worker.config import (
     InvalidCameraConfigError,
@@ -30,6 +31,8 @@ from services.pantograph_worker.geometry import (
 from services.pantograph_worker.gstreamer_source import (
     SOFTWARE_DECODER,
     BackoffPolicy,
+    GstFrameReader,
+    GstPipelineError,
     build_file_pipeline,
     build_rtsp_pipeline,
     quote_pipeline_value,
@@ -628,6 +631,160 @@ class WorkerApiTests(unittest.TestCase):
 
         self.assertIn(b"imagen-jpeg", body)
         self.assertIn(DEFAULT_BOUNDARY.encode("ascii"), body)
+
+
+class GstReaderTests(unittest.TestCase):
+    """El lector GStreamer, con un Gst falso: errores del bus y stall."""
+
+    def _patch_gst(self):
+        from services.pantograph_worker import gstreamer_source as mod
+
+        class _Gst:
+            class MessageType:
+                ERROR = 1
+                EOS = 2
+
+        patcher = mock.patch.object(mod, "_import_gst", return_value=_Gst())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _reader(**kwargs):
+        return GstFrameReader("pipeline", **kwargs)
+
+    def test_bus_error_is_raised(self):
+        class _Sink:
+            def emit(self, name, *args):
+                return None
+
+        class _Error:
+            message = "RTSP no responde"
+
+        class _Message:
+            type = 1  # ERROR
+
+            def parse_error(self):
+                return _Error(), ""
+
+        class _Bus:
+            def timed_pop_filtered(self, timeout, types):
+                return _Message()
+
+        reader = self._reader()
+        reader._sink = _Sink()
+        reader._bus = _Bus()
+        self._patch_gst()
+
+        with self.assertRaises(GstPipelineError) as ctx:
+            reader.read_frame()
+
+        self.assertIn("RTSP no responde", str(ctx.exception))
+
+    def test_eos_is_raised(self):
+        class _Sink:
+            def emit(self, name, *args):
+                return None
+
+        class _Message:
+            type = 2  # EOS
+
+        class _Bus:
+            def timed_pop_filtered(self, timeout, types):
+                return _Message()
+
+        reader = self._reader()
+        reader._sink = _Sink()
+        reader._bus = _Bus()
+        self._patch_gst()
+
+        with self.assertRaises(GstPipelineError) as ctx:
+            reader.read_frame()
+
+        self.assertIn("fin del stream", str(ctx.exception))
+
+    def test_stalled_detection(self):
+        reader = self._reader(stall_timeout_s=5.0)
+        reader._connected_at = 100.0
+
+        self.assertFalse(reader._stalled(104.0))
+        self.assertTrue(reader._stalled(106.0))
+
+        reader._last_frame_at = 200.0
+        self.assertFalse(reader._stalled(204.0))
+        self.assertTrue(reader._stalled(206.0))
+
+    def test_stall_raises_without_frames(self):
+        class _Sink:
+            def emit(self, name, *args):
+                return None
+
+        class _Bus:
+            def timed_pop_filtered(self, timeout, types):
+                return None
+
+        reader = self._reader(stall_timeout_s=5.0)
+        reader._sink = _Sink()
+        reader._bus = _Bus()
+        reader._connected_at = time.monotonic() - 100.0
+        self._patch_gst()
+
+        with self.assertRaises(GstPipelineError) as ctx:
+            reader.read_frame()
+
+        self.assertIn("sin fotogramas", str(ctx.exception))
+
+
+class WorkerStateTests(unittest.TestCase):
+    """El worker pasa a 'streaming' sólo tras el primer fotograma."""
+
+    def _worker(self, frames):
+        from services.pantograph_worker.config import PantographCamera
+        from services.pantograph_worker.worker import PantographWorker
+
+        camera = PantographCamera(
+            camera_id="cam1", rtsp_url="rtsp://127.0.0.1:8554/gopro_cam1"
+        )
+        status = WorkerStatusTracker("cam1")
+
+        states = []
+        original = status.set_source_state
+
+        def tracking(state, error=None):
+            states.append(state)
+            original(state, error)
+
+        status.set_source_state = tracking
+
+        class FakeReader:
+            def __init__(self, stop_event):
+                self._stop_event = stop_event
+
+            def connect(self):
+                pass
+
+            def frames(self):
+                for _ in range(frames):
+                    yield object()
+                self._stop_event.set()
+
+            def disconnect(self):
+                pass
+
+        worker = PantographWorker(camera, status=status)
+        worker.process_frame = lambda frame: None
+        worker._reader_factory = lambda cam: FakeReader(worker._stop_event)
+
+        return worker, states
+
+    def test_streaming_after_first_frame(self):
+        worker, states = self._worker(frames=1)
+        worker._run()
+        self.assertIn("streaming", states)
+
+    def test_no_streaming_without_frames(self):
+        worker, states = self._worker(frames=0)
+        worker._run()
+        self.assertNotIn("streaming", states)
 
 
 if __name__ == "__main__":
