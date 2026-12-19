@@ -45,6 +45,7 @@ from services.agx_core.media_storage import (
     resolve_media_path,
 )
 from services.agx_core.nx_client import NXGatewayClient
+from services.agx_core.recamera import ReCameraServiceClient
 from services.agx_core.pantograph import (
     PantographWorkerClient,
     PantographWorkerError,
@@ -79,6 +80,7 @@ from services.pantograph_worker.config import InvalidCameraConfigError, UnknownC
 from services.pantograph_worker.mjpeg import MIXED_CONTENT_TYPE
 
 nx = NXGatewayClient()
+recamera = ReCameraServiceClient()
 telemetry_store = InfluxStore()
 power_scheduler = PowerScheduler()
 
@@ -411,6 +413,101 @@ def _session_health() -> dict:
         "status": active["status"],
         "started_at_utc_ns": active["started_at_utc_ns"],
     }
+
+
+# ---------------------------------------------------------------------------
+# reCamera: fuente de video externa consumida por la AGX.
+# No forma parte de /api/v1/cameras: no es una GoPro (sin serial ni batería).
+# ---------------------------------------------------------------------------
+
+
+def _sanitize_recamera(value: str) -> str:
+    """Evita filtrar la dirección interna del servicio reCamera."""
+    text = str(value)
+    for secret in (recamera.http_base, "127.0.0.1:8020"):
+        text = text.replace(secret, "<recamera-service>")
+    return text
+
+
+async def _recamera_proxy(
+    method: str,
+    path: str,
+    *,
+    params: dict | None = None,
+    json_body: dict | None = None,
+    timeout: float = 10.0,
+):
+    try:
+        return await recamera.request(
+            method,
+            path,
+            params=params,
+            json_body=json_body,
+            timeout=timeout,
+        )
+    except httpx.HTTPStatusError as exc:
+        try:
+            payload = exc.response.json()
+        except ValueError:
+            payload = None
+
+        if isinstance(payload, dict) and "detail" in payload:
+            detail = payload["detail"]
+        elif payload is not None:
+            detail = payload
+        else:
+            detail = _sanitize_recamera(exc.response.text)
+
+        raise HTTPException(
+            status_code=exc.response.status_code,
+            detail=detail,
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=_sanitize_recamera(str(exc)),
+        ) from exc
+
+
+def _validate_recamera_source_id(source_id: str) -> str:
+    if not CAMERA_ID_PATTERN.fullmatch(source_id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"source_id inválido: {source_id}",
+        )
+    return source_id
+
+
+@app.get("/api/v1/recamera")
+async def recamera_list():
+    payload = await _recamera_proxy("GET", "/api/v1/recamera")
+    items = payload if isinstance(payload, list) else []
+    for item in items:
+        if isinstance(item, dict) and "source_id" in item:
+            item["webrtc_url"] = f"/webrtc/{item['source_id']}"
+    return items
+
+
+@app.get("/api/v1/recamera/{source_id}/status")
+async def recamera_status(source_id: str):
+    _validate_recamera_source_id(source_id)
+    return await _recamera_proxy("GET", f"/api/v1/recamera/{source_id}/status")
+
+
+@app.post("/api/v1/recamera/{source_id}/start")
+async def recamera_start(source_id: str):
+    _validate_recamera_source_id(source_id)
+    return await _recamera_proxy(
+        "POST",
+        f"/api/v1/recamera/{source_id}/start",
+        timeout=30.0,
+    )
+
+
+@app.post("/api/v1/recamera/{source_id}/stop")
+async def recamera_stop(source_id: str):
+    _validate_recamera_source_id(source_id)
+    return await _recamera_proxy("POST", f"/api/v1/recamera/{source_id}/stop")
 
 
 @app.get("/health")
