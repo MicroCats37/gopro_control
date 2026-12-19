@@ -551,7 +551,7 @@ async def list_sources():
         cameras = []
 
     try:
-        recameras = await _recamera_proxy("GET", "/api/v1/recamera")
+        recameras = await recamera_list()
     except HTTPException:
         recameras = []
 
