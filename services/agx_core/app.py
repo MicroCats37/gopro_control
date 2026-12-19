@@ -531,6 +531,73 @@ async def test_stream_status():
     return test_stream.status()
 
 
+async def _worker_active(camera_id: str) -> bool:
+    """Verdadero si el worker del pantógrafo está procesando esta cámara."""
+
+    try:
+        status = await _pantograph_worker_client().status(camera_id)
+        return status.get("source_state") == "streaming"
+    except Exception:  # noqa: BLE001 - sin worker no hay indicador
+        return False
+
+
+@app.get("/api/v1/sources")
+async def list_sources():
+    """Fuentes de video unificadas: GoPro + reCamera, con estado y worker."""
+
+    try:
+        cameras = await list_cameras()
+    except HTTPException:
+        cameras = []
+
+    try:
+        recameras = await _recamera_proxy("GET", "/api/v1/recamera")
+    except HTTPException:
+        recameras = []
+
+    if not isinstance(recameras, list):
+        recameras = []
+
+    sources = []
+
+    for camera in cameras:
+        if not isinstance(camera, dict):
+            continue
+        camera_id = camera.get("camera_id")
+        sources.append(
+            {
+                "source_id": camera_id,
+                "kind": "gopro",
+                "label": (
+                    f"CAM {camera_id[3:]}" if camera_id.startswith("cam") else camera_id
+                ),
+                "connected": camera.get("connected") is True,
+                "streaming": camera.get("streaming") is True,
+                "worker_active": await _worker_active(camera_id),
+                "webrtc_url": camera.get("webrtc_url"),
+            }
+        )
+
+    for recam in recameras:
+        if not isinstance(recam, dict):
+            continue
+        source_id = recam.get("source_id")
+        online = recam.get("state") == "streaming"
+        sources.append(
+            {
+                "source_id": source_id,
+                "kind": "recamera",
+                "label": source_id,
+                "connected": online,
+                "streaming": online,
+                "worker_active": await _worker_active(source_id),
+                "webrtc_url": recam.get("webrtc_url"),
+            }
+        )
+
+    return sources
+
+
 @app.get("/health")
 async def health():
     edge_result, influx_result, mediamtx_result = await asyncio.gather(
@@ -642,9 +709,45 @@ async def _camera_enriched(descriptor: dict) -> dict:
     return item
 
 
+def _offline_camera_fallback() -> list[dict]:
+    """Cámaras locales degradadas a ``offline`` cuando el NX no responde.
+
+    Evita que una caída del NX rompa toda la lista con un 502: el frontend
+    debe poder pintar las cámaras como "no conectar" en vez de un error crudo.
+    """
+
+    try:
+        cameras = pantograph_catalog().list()
+    except Exception:  # noqa: BLE001 - el fallback nunca rompe la lista
+        return []
+
+    items = []
+    for camera in cameras:
+        if camera.camera_id.startswith("test_"):
+            continue
+        path = camera.rtsp_url.rsplit("/", 1)[-1]
+        items.append(
+            {
+                "camera_id": camera.camera_id,
+                "connected": False,
+                "recording": False,
+                "streaming": False,
+                "nx_online": False,
+                "enabled": camera.enabled,
+                "webrtc_url": f"/webrtc/{path}",
+            }
+        )
+    return items
+
+
 @app.get("/api/v1/cameras")
 async def list_cameras():
-    payload = await _proxy("GET", "/api/v1/cameras")
+    try:
+        payload = await _proxy("GET", "/api/v1/cameras")
+    except HTTPException as exc:
+        if exc.status_code == 502:
+            return _offline_camera_fallback()
+        raise
 
     if isinstance(payload, dict):
         descriptors = payload.get("cameras", [])
