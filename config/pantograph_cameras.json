@@ -24,6 +24,14 @@
       "height": 720,
       "fps": 30,
       "description": "GoPro MAX reservada. Mantener deshabilitada hasta su validacion especifica."
+    },
+    "test_cam1": {
+      "mediamtx_path": "gopro_test_cam1",
+      "enabled": true,
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "description": "Camara de prueba para validar el worker por RTSP (loop de ffmpeg)."
     }
   }
 }
