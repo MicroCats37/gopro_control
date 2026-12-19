@@ -72,3 +72,9 @@ paths:
   # el source_id del catálogo para que el indexador lo catalogue por camera_id.
   recam1:
     source: publisher
+
+  # Stream de prueba del worker del pantógrafo. ``record: no`` para no
+  # ensuciar el catálogo real con las corridas de validación RTSP.
+  gopro_test_cam1:
+    source: publisher
+    record: no

@@ -46,6 +46,7 @@ from services.agx_core.media_storage import (
 )
 from services.agx_core.nx_client import NXGatewayClient
 from services.agx_core.recamera import ReCameraServiceClient
+from services.agx_core.test_stream import TestStreamController
 from services.agx_core.pantograph import (
     PantographWorkerClient,
     PantographWorkerError,
@@ -81,6 +82,7 @@ from services.pantograph_worker.mjpeg import MIXED_CONTENT_TYPE
 
 nx = NXGatewayClient()
 recamera = ReCameraServiceClient()
+test_stream = TestStreamController()
 telemetry_store = InfluxStore()
 power_scheduler = PowerScheduler()
 
@@ -508,6 +510,25 @@ async def recamera_start(source_id: str):
 async def recamera_stop(source_id: str):
     _validate_recamera_source_id(source_id)
     return await _recamera_proxy("POST", f"/api/v1/recamera/{source_id}/stop")
+
+
+@app.post("/api/v1/pantograph/test-stream/start")
+async def test_stream_start():
+    """Arranca el stream de prueba (loop de ffmpeg) hacia MediaMTX."""
+
+    return test_stream.start()
+
+
+@app.post("/api/v1/pantograph/test-stream/stop")
+async def test_stream_stop():
+    """Para el stream de prueba."""
+
+    return test_stream.stop()
+
+
+@app.get("/api/v1/pantograph/test-stream/status")
+async def test_stream_status():
+    return test_stream.status()
 
 
 @app.get("/health")
