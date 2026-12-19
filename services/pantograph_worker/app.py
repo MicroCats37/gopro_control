@@ -23,6 +23,12 @@ from services.pantograph_worker.config import (
     PantographCameraCatalog,
     UnknownCameraError,
 )
+from services.pantograph_worker.gstreamer_source import (
+    build_file_pipeline,
+    build_rtsp_pipeline,
+    probe_pipeline,
+    probe_video_codec,
+)
 from services.pantograph_worker.mjpeg import MIXED_CONTENT_TYPE, multipart_stream
 from services.pantograph_worker.processing import build_processor
 from services.pantograph_worker.reports import build_report_writer
@@ -79,6 +85,14 @@ class StartRequest(BaseModel):
 
     source_file: str | None = None
     calibration: dict | None = None
+
+
+class CamTestRequest(BaseModel):
+    """Cuerpo del preflight de una fuente (``camtest``)."""
+
+    source: str = "rtsp"
+    source_file: str | None = None
+    timeout_ms: int = 10_000
 
 
 def _calibration_from_payload(payload: object) -> PantographCalibration:
@@ -221,6 +235,57 @@ async def pantograph_stop(camera_id: str) -> dict:
         "camera_id": camera_id,
         "running": worker.running,
         "message": "worker parado",
+    }
+
+
+@app.post("/api/v1/pantograph/{camera_id}/camtest")
+async def pantograph_camtest(camera_id: str, request: CamTestRequest) -> dict:
+    """Valida una fuente (fichero o RTSP) sin arrancar el worker.
+
+    Corre la cadena GStreamer acotada (depayload/parse/decodificación) con
+    el decodificador por software, sin GPU ni detector, y devuelve lo
+    observado. No toca ``_workers``.
+    """
+
+    try:
+        camera = catalog().get(camera_id)
+    except UnknownCameraError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if request.source not in ("rtsp", "file"):
+        raise HTTPException(
+            status_code=422, detail=f"fuente no soportada: {request.source}"
+        )
+
+    timeout_s = max(1.0, min(request.timeout_ms / 1000.0, 30.0))
+
+    if request.source == "file":
+        if not request.source_file:
+            raise HTTPException(
+                status_code=422, detail="source_file es obligatorio en modo fichero"
+            )
+        codec = probe_video_codec(request.source_file)
+        pipeline = build_file_pipeline(
+            request.source_file, width=camera.width, height=camera.height
+        )
+    else:
+        codec = "h264"
+        pipeline = build_rtsp_pipeline(camera)
+
+    observed = probe_pipeline(pipeline, timeout_s=timeout_s)
+
+    return {
+        "ok": observed["error"] is None and observed["frames"] > 0,
+        "camera_id": camera_id,
+        "source": request.source,
+        "codec": codec,
+        "observed": {
+            "frames": observed["frames"],
+            "fps": observed["fps"],
+            "width": observed["width"],
+            "height": observed["height"],
+        },
+        "error": observed["error"],
     }
 
 

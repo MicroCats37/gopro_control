@@ -149,6 +149,12 @@ def _probe_video_codec(path: str) -> str:
     return "h264"
 
 
+def probe_video_codec(path: str) -> str:
+    """Codec del vídeo (``h264`` o ``hevc``) para el preflight ``camtest``."""
+
+    return _probe_video_codec(path)
+
+
 def build_file_pipeline(
     path: str,
     *,
@@ -379,3 +385,56 @@ class GstFrameReader:
     def _notify(self, state: str) -> None:
         if self._on_state is not None:
             self._on_state(state)
+
+
+def probe_pipeline(
+    pipeline_description: str,
+    *,
+    max_frames: int = 10,
+    timeout_s: float = 10.0,
+) -> dict:
+    """Corre el pipeline acotado y devuelve lo observado, sin GPU.
+
+    Es el preflight de ``camtest``: valida la cadena real de GStreamer
+    (depayload/parse/decodificación) con el decodificador por software, sin
+    montar el worker ni tocar el detector.
+    """
+
+    reader = GstFrameReader(pipeline_description, stall_timeout_s=timeout_s)
+    frames = 0
+    width = None
+    height = None
+    error = None
+    timestamps: list[float] = []
+    started = time.monotonic()
+
+    try:
+        reader.connect()
+        for frame in reader.frames():
+            frames += 1
+            if width is None:
+                width, height = frame.width, frame.height
+            timestamps.append(time.monotonic())
+            if frames >= max_frames or timestamps[-1] - started > timeout_s:
+                break
+    except (GstPipelineError, GstUnavailableError) as exc:
+        error = str(exc)
+    finally:
+        try:
+            reader.disconnect()
+        except Exception:  # noqa: BLE001 - cierre best effort
+            pass
+
+    fps = None
+    if len(timestamps) >= 2:
+        span = timestamps[-1] - timestamps[0]
+        if span > 0:
+            fps = round((len(timestamps) - 1) / span, 2)
+
+    return {
+        "frames": frames,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "error": error,
+    }

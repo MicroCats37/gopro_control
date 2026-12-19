@@ -733,6 +733,56 @@ class GstReaderTests(unittest.TestCase):
 
         self.assertIn("sin fotogramas", str(ctx.exception))
 
+    def test_probe_pipeline_reports_error(self):
+        from services.pantograph_worker import gstreamer_source as mod
+
+        class _FakeReader:
+            def __init__(self, pipeline, **kwargs):
+                self.pipeline = pipeline
+
+            def connect(self):
+                pass
+
+            def frames(self):
+                raise GstPipelineError("RTSP no responde")
+                yield  # pragma: no cover - hace de frames() un generador
+
+            def disconnect(self):
+                pass
+
+        with mock.patch.object(mod, "GstFrameReader", _FakeReader):
+            result = mod.probe_pipeline("pipeline", timeout_s=5.0)
+
+        self.assertEqual(result["frames"], 0)
+        self.assertIsNone(result["width"])
+        self.assertIn("RTSP no responde", result["error"])
+
+    def test_probe_pipeline_reports_frames(self):
+        from services.pantograph_worker import gstreamer_source as mod
+        from services.pantograph_worker.gstreamer_source import VideoFrame
+
+        class _FakeReader:
+            def __init__(self, pipeline, **kwargs):
+                self.pipeline = pipeline
+
+            def connect(self):
+                pass
+
+            def frames(self):
+                for _ in range(3):
+                    yield VideoFrame(data=b"\x00" * 3, width=320, height=240, channels=3)
+
+            def disconnect(self):
+                pass
+
+        with mock.patch.object(mod, "GstFrameReader", _FakeReader):
+            result = mod.probe_pipeline("pipeline", max_frames=3)
+
+        self.assertEqual(result["frames"], 3)
+        self.assertEqual(result["width"], 320)
+        self.assertEqual(result["height"], 240)
+        self.assertIsNone(result["error"])
+
 
 class WorkerStateTests(unittest.TestCase):
     """El worker pasa a 'streaming' sólo tras el primer fotograma."""
