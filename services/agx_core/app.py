@@ -747,7 +747,9 @@ def _offline_camera_fallback() -> list[dict]:
 @app.get("/api/v1/cameras")
 async def list_cameras():
     try:
-        payload = await _proxy("GET", "/api/v1/cameras")
+        # Timeout corto a propósito: con el NX caído el fallback offline debe
+        # entrar rápido, si no la lista supera el timeout del frontend.
+        payload = await _proxy("GET", "/api/v1/cameras", timeout=3.0)
     except HTTPException as exc:
         if exc.status_code == 502:
             return _offline_camera_fallback()
