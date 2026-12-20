@@ -592,6 +592,10 @@ async def list_sources():
                 "streaming": online,
                 "worker_active": await _worker_active(source_id),
                 "webrtc_url": recam.get("webrtc_url"),
+                "state": recam.get("state"),
+                "last_error": recam.get("last_error"),
+                "rtsp_ready": recam.get("rtsp_ready"),
+                "pid": recam.get("pid"),
             }
         )
 
