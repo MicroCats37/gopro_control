@@ -412,6 +412,30 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("720p", result["notes"][0])
 
+    async def test_recording_preset_replaces_incompatible_hypersmooth(self):
+        camera = FakeVideoCamera(current={
+            "ok": True,
+            "video": {
+                "resolution": {"name": "NUM_2_7K", "value": 4},
+                "fps": {"name": "NUM_60_0", "value": 5},
+                "lens": {"name": "WIDE", "value": 0},
+                "hypersmooth": {"name": "BOOST", "value": 3},
+                "gps": {"name": "ON", "value": 1},
+                "aspect_ratio": {"name": "NUM_16_9", "value": 0},
+            },
+            "status": {"encoding": False},
+        })
+
+        result = await camera.apply_video_preset("recording")
+
+        self.assertEqual(result["applied"]["fps"], 120)
+        self.assertEqual(result["applied"]["hypersmooth"], "high")
+        self.assertEqual(result["target"]["hypersmooth"], "high")
+        self.assertEqual(
+            camera.configure_calls[0]["write_order"],
+            ("hypersmooth", "fps", "resolution", "lens", "gps"),
+        )
+
     async def test_preset_is_idempotent_after_camera_confirms_target(self):
         camera = FakeVideoCamera()
 

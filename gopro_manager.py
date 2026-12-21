@@ -977,8 +977,16 @@ class GoProManager:
 
         presets = {
             "stream": {"resolution": "1080", "fps": 30},
-            "recording": {"resolution": "2.7k", "fps": 120},
-            "recording/4k120": {"resolution": "4k", "fps": 120},
+            "recording": {
+                "resolution": "2.7k",
+                "fps": 120,
+                "hypersmooth": "high",
+            },
+            "recording/4k120": {
+                "resolution": "4k",
+                "fps": 120,
+                "hypersmooth": "high",
+            },
         }
         target = presets.get(preset)
         if target is None:
@@ -992,9 +1000,14 @@ class GoProManager:
         if hasattr(VideoLens, "WIDE") and "wide" in self.SUPPORTED_LENSES:
             updates["lens"] = "wide"
 
+        write_order = (
+            ("hypersmooth", "fps", "resolution", "lens", "gps")
+            if preset.startswith("recording")
+            else ("fps", "resolution", "lens", "hypersmooth", "gps")
+        )
         result = await self.apply_video_settings(
             updates,
-            write_order=("fps", "resolution", "lens", "hypersmooth", "gps"),
+            write_order=write_order,
             preset_name=preset,
         )
         if result["mismatches"]:
