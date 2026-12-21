@@ -58,6 +58,23 @@ class FakeGopro:
     is_open = True
     ip_address = "172.21.100.51"
 
+    def __init__(self):
+        class VideoPerformanceSetting:
+            def __init__(self):
+                self.values = []
+
+            async def set(self, value):
+                self.values.append(value)
+                return type("Response", (), {
+                    "ok": True,
+                    "status": "ErrorCode.SUCCESS",
+                    "data": {},
+                })()
+
+        self.http_setting = type("HttpSetting", (), {
+            "video_performance_mode": VideoPerformanceSetting(),
+        })()
+
 
 class FakeVideoCamera(GoProManager):
     """Cámara simulada: solo ajustes de video, sin hardware."""
@@ -432,9 +449,26 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["applied"]["hypersmooth"], "high")
         self.assertEqual(result["target"]["hypersmooth"], "high")
         self.assertEqual(
-            camera.configure_calls[0]["write_order"],
-            ("hypersmooth", "fps", "resolution", "lens", "gps"),
+            [
+                int(value)
+                for value in camera.gopro.http_setting.video_performance_mode.values
+            ],
+            [0],
         )
+        self.assertEqual(
+            camera.configure_calls[0]["write_order"],
+            ("fps", "resolution", "lens", "hypersmooth", "gps"),
+        )
+
+    async def test_4k120_preset_uses_supported_hypersmooth(self):
+        camera = FakeVideoCamera()
+
+        result = await camera.apply_video_preset("recording/4k120")
+
+        self.assertEqual(result["applied"]["resolution"], "4K")
+        self.assertEqual(result["applied"]["fps"], 120)
+        self.assertEqual(result["applied"]["hypersmooth"], "standard")
+        self.assertEqual(result["target"]["hypersmooth"], "standard")
 
     async def test_preset_is_idempotent_after_camera_confirms_target(self):
         camera = FakeVideoCamera()

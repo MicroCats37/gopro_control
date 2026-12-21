@@ -19,6 +19,7 @@ from open_gopro.models.constants.settings import (
     FramesPerSecond,
     VideoLens,
     Hypersmooth,
+    VideoPerformanceMode,
     Gps,
 )
 
@@ -985,7 +986,7 @@ class GoProManager:
             "recording/4k120": {
                 "resolution": "4k",
                 "fps": 120,
-                "hypersmooth": "high",
+                "hypersmooth": "standard",
             },
         }
         target = presets.get(preset)
@@ -1000,14 +1001,31 @@ class GoProManager:
         if hasattr(VideoLens, "WIDE") and "wide" in self.SUPPORTED_LENSES:
             updates["lens"] = "wide"
 
-        write_order = (
-            ("hypersmooth", "fps", "resolution", "lens", "gps")
-            if preset.startswith("recording")
-            else ("fps", "resolution", "lens", "hypersmooth", "gps")
-        )
+        if preset.startswith("recording"):
+            async with self.lock:
+                self._check_connection()
+                response = await self.gopro.http_setting.video_performance_mode.set(
+                    VideoPerformanceMode.MAXIMUM_VIDEO_PERFORMANCE
+                )
+                if not response.ok:
+                    data = getattr(response, "data", None)
+                    if hasattr(data, "model_dump"):
+                        data = data.model_dump()
+                    supported_options = (
+                        data.get("supported_options")
+                        if isinstance(data, dict)
+                        else None
+                    )
+                    raise PresetRejectedError(
+                        preset,
+                        "video_performance_mode",
+                        supported_options=supported_options,
+                    )
+                await asyncio.sleep(0.5)
+
         result = await self.apply_video_settings(
             updates,
-            write_order=write_order,
+            write_order=("fps", "resolution", "lens", "hypersmooth", "gps"),
             preset_name=preset,
         )
         if result["mismatches"]:
