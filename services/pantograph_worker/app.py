@@ -69,7 +69,14 @@ def _detector_kwargs(detector_name: str) -> dict:
     if detector_name != "kornia-double-edge":
         return {}
 
-    kwargs: dict = {}
+    kwargs: dict = {
+        "expected_thickness_px": 37.0,
+        "thickness_tolerance_px": 6.0,
+        "min_support_fraction": 0.10,
+        "ambiguity_margin": 0.05,
+        "strip_roi": (420, 170, 940, 270),
+        "profiles_roi": (256, 72, 1024, 240),
+    }
     mapping = {
         "expected_thickness_px": DOUBLE_EDGE_THICKNESS_ENV,
         "thickness_tolerance_px": DOUBLE_EDGE_TOLERANCE_ENV,
@@ -226,7 +233,12 @@ def _worker(
             worker = None
 
     if worker is None:
-        detector_name = os.getenv(DETECTOR_ENV, "none")
+        configured_detector = os.getenv(DETECTOR_ENV, "none")
+        detector_name = (
+            "kornia-double-edge"
+            if configured_detector == "kornia-contact-strip"
+            else configured_detector
+        )
         source = WorkerSource.file(source_file) if source_file else _source()
         loaded = calibration if calibration is not None else _calibration(camera)
 
