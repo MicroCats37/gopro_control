@@ -744,6 +744,16 @@ def build_processor(
             calibration=calibration,
         )
 
+    if detector_name == "kornia-double-edge":
+        from services.pantograph_worker.double_edge import (  # noqa: PLC0415 - import perezoso
+            KorniaDoubleEdgeDetector,
+        )
+
+        return KorniaPantographProcessor(
+            KorniaDoubleEdgeDetector(**kwargs),
+            calibration=calibration,
+        )
+
     if detector_name == "none":
         return KorniaPantographProcessor(NullDetector(), calibration=calibration)
 

@@ -30,6 +30,7 @@ AXIS_COLOR: tuple[float, float, float] = (0.10, 0.85, 0.85)
 CENTER_COLOR: tuple[float, float, float] = (1.00, 1.00, 1.00)
 PROJECTION_COLOR: tuple[float, float, float] = (1.00, 0.45, 0.85)
 STRIP_COLOR: tuple[float, float, float] = (0.10, 0.85, 1.00)
+LOWER_EDGE_COLOR: tuple[float, float, float] = (0.10, 0.55, 1.00)
 UPPER_PROFILE_COLOR: tuple[float, float, float] = (1.00, 0.72, 0.15)
 CONTACT_OUTLINE_COLOR: tuple[float, float, float] = (1.00, 1.00, 1.00)
 
@@ -47,12 +48,19 @@ def detection_line_color(
     index: int,
     state: str,
 ) -> tuple[float, float, float]:
-    """Colores semánticos para las dos rectas del detector de contacto."""
+    """Colores semánticos para las rectas del detector de contacto."""
 
     if detector == "kornia-contact-strip":
         if index == 0:
             return STRIP_COLOR
         if index == 1:
+            return UPPER_PROFILE_COLOR
+    if detector == "kornia-double-edge":
+        if index == 0:
+            return STRIP_COLOR
+        if index == 1:
+            return LOWER_EDGE_COLOR
+        if index == 2:
             return UPPER_PROFILE_COLOR
     return state_color(state)
 
