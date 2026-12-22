@@ -1,8 +1,7 @@
 """Esquema y migración segura del catálogo SQLite de la AGX.
 
-El catálogo es el mismo fichero para videos, sesiones y eventos. La
-migración es incremental: nunca recrea tablas, conserva las filas
-existentes y añade ``videos.session_id`` solo cuando falta.
+El catálogo es el mismo fichero para videos, sesiones, eventos y etiquetas de
+captura. La migración es incremental: nunca recrea tablas ni pierde filas.
 """
 
 from __future__ import annotations
@@ -19,6 +18,7 @@ CREATE TABLE IF NOT EXISTS videos (
     video_id TEXT PRIMARY KEY,
     camera_id TEXT NOT NULL,
     filename TEXT NOT NULL,
+    title TEXT,
     relative_path TEXT NOT NULL UNIQUE,
     size_bytes INTEGER NOT NULL DEFAULT 0,
     sha256 TEXT NOT NULL,
@@ -41,6 +41,19 @@ CREATE INDEX IF NOT EXISTS idx_videos_camera_time
     ON videos(camera_id, start_utc_ns);
 CREATE INDEX IF NOT EXISTS idx_videos_start
     ON videos(start_utc_ns);
+
+CREATE TABLE IF NOT EXISTS capture_labels (
+    capture_id INTEGER PRIMARY KEY,
+    camera_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    title TEXT NOT NULL,
+    started_at_utc_ns INTEGER NOT NULL,
+    ended_at_utc_ns INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_capture_labels_match
+    ON capture_labels(camera_id, source, started_at_utc_ns);
 
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
@@ -132,6 +145,7 @@ def initialize_catalog(connection: sqlite3.Connection) -> None:
 
     connection.executescript(SCHEMA)
     _ensure_column(connection, "videos", "session_id", "TEXT")
+    _ensure_column(connection, "videos", "title", "TEXT")
     _ensure_column(
         connection,
         "videos",

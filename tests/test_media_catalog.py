@@ -27,12 +27,13 @@ def _client():
     )
 
 
-def _put(camera_id, filename, payload):
+def _put(camera_id, filename, payload, headers=None):
     async def scenario():
         async with _client() as client:
             return await client.put(
                 f"/api/v1/storage/media/{camera_id}/{filename}",
                 content=payload,
+                headers=headers,
             )
 
     return asyncio.run(scenario())
@@ -133,6 +134,35 @@ class MediaCatalogTests(unittest.TestCase):
 
         self.assertEqual(native["video"]["source"], "gopro_native")
         self.assertEqual(stream["video"]["source"], STREAM_SOURCE)
+
+    def test_capture_label_matches_its_source_and_capture_window(self):
+        self.catalog.begin_capture_label(
+            camera_id="cam1",
+            source="gopro_native",
+            title="Pantograph inspection",
+            started_at_utc_ns=1_000,
+        )
+        self.catalog.end_capture_label(
+            camera_id="cam1",
+            source="gopro_native",
+            ended_at_utc_ns=2_000,
+        )
+
+        self.assertEqual(
+            self.catalog.capture_title_for(
+                camera_id="cam1",
+                source="gopro_native",
+                captured_at_utc_ns=1_500,
+            ),
+            "Pantograph inspection",
+        )
+        self.assertIsNone(
+            self.catalog.capture_title_for(
+                camera_id="cam1",
+                source=STREAM_SOURCE,
+                captured_at_utc_ns=1_500,
+            )
+        )
 
     def test_source_migration_keeps_native_rows(self):
         legacy_path = Path(self.root) / "legacy.db"
@@ -309,6 +339,39 @@ class VideoApiTests(unittest.TestCase):
             second.json()["video_id"],
         )
         self.assertEqual(self.catalog.count(), 1)
+
+    def test_receiver_assigns_capture_title_and_gopro_timestamp(self):
+        captured_at = "2026-12-22T15:30:00Z"
+        captured_at_ns = int(
+            datetime(2026, 12, 22, 15, 30, tzinfo=timezone.utc).timestamp()
+            * 1_000_000_000
+        )
+        self.catalog.begin_capture_label(
+            camera_id="cam1",
+            source="gopro_native",
+            title="Pantograph inspection",
+            started_at_utc_ns=captured_at_ns - 10_000_000_000,
+        )
+        self.catalog.end_capture_label(
+            camera_id="cam1",
+            source="gopro_native",
+            ended_at_utc_ns=captured_at_ns + 10_000_000_000,
+        )
+
+        response = _put(
+            "cam1",
+            "GX010002.MP4",
+            self.payload,
+            headers={"X-GoPro-Created-At": captured_at},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["title"], "Pantograph inspection")
+        self.assertEqual(body["metadata"]["start_utc_ns"], captured_at_ns)
+        stored = self.catalog.get_video(body["video_id"])
+        self.assertEqual(stored["title"], "Pantograph inspection")
+        self.assertEqual(stored["start_utc_ns"], captured_at_ns)
 
     def test_video_list_detail_and_playback_url_are_relative(self):
         received = _put("cam1", "GX010001.MP4", self.payload).json()
@@ -602,6 +665,36 @@ class StreamArchiveIndexerTests(unittest.TestCase):
         self.assertEqual(
             row["sha256"],
             hashlib.sha256(b"stable-stream-segment").hexdigest(),
+        )
+
+    def test_stream_segment_inherits_active_capture_title(self):
+        expected_start = int(
+            datetime(
+                2026,
+                12,
+                3,
+                17,
+                48,
+                10,
+                301056,
+                tzinfo=timezone.utc,
+            ).timestamp()
+            * 1_000_000_000
+        )
+        self.catalog.begin_capture_label(
+            camera_id="cam1",
+            source=STREAM_SOURCE,
+            title="Live pantograph",
+            started_at_utc_ns=expected_start - 1,
+        )
+
+        indexer = self._indexer()
+        indexer.scan()
+        indexer.scan()
+
+        self.assertEqual(
+            self.catalog.list_videos(limit=1)[0]["title"],
+            "Live pantograph",
         )
 
     def test_prunes_catalog_row_after_segment_disappears(self):

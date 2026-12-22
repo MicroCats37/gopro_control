@@ -53,6 +53,7 @@ class MediaCatalog:
         *,
         camera_id: str,
         filename: str,
+        title: str | None = None,
         relative_path: str,
         size_bytes: int,
         sha256: str,
@@ -70,6 +71,7 @@ class MediaCatalog:
         values = {
             "camera_id": camera_id,
             "filename": filename,
+            "title": title,
             "relative_path": relative_path,
             "size_bytes": int(size_bytes),
             "sha256": sha256,
@@ -90,6 +92,20 @@ class MediaCatalog:
                 (sha256,),
             ).fetchone()
             if existing is not None:
+                if title and not existing["title"]:
+                    with connection:
+                        connection.execute(
+                            """
+                            UPDATE videos
+                            SET title = ?, updated_at = ?
+                            WHERE video_id = ?
+                            """,
+                            (title, now, existing["video_id"]),
+                        )
+                    existing = connection.execute(
+                        "SELECT * FROM videos WHERE video_id = ?",
+                        (existing["video_id"],),
+                    ).fetchone()
                 return {
                     "video": dict(existing),
                     "created": False,
@@ -109,6 +125,7 @@ class MediaCatalog:
                             UPDATE videos SET
                                 camera_id = ?,
                                 filename = ?,
+                                title = ?,
                                 size_bytes = ?,
                                 sha256 = ?,
                                 start_utc_ns = ?,
@@ -127,6 +144,7 @@ class MediaCatalog:
                             (
                                 values["camera_id"],
                                 values["filename"],
+                                values["title"],
                                 values["size_bytes"],
                                 values["sha256"],
                                 values["start_utc_ns"],
@@ -147,17 +165,18 @@ class MediaCatalog:
                         connection.execute(
                             """
                             INSERT INTO videos (
-                                video_id, camera_id, filename, relative_path,
+                                video_id, camera_id, filename, title, relative_path,
                                 size_bytes, sha256, start_utc_ns, end_utc_ns,
                                 duration_s, width, height, fps, codec, source,
                                 telemetry_processed, session_id, created_at,
                                 updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                             """,
                             (
                                 video_id_for_sha(sha256),
                                 values["camera_id"],
                                 values["filename"],
+                                values["title"],
                                 values["relative_path"],
                                 values["size_bytes"],
                                 values["sha256"],
@@ -339,6 +358,99 @@ class MediaCatalog:
                     (session_id, _utc_now(), video_id),
                 )
         return cursor.rowcount > 0
+
+    def begin_capture_label(
+        self,
+        *,
+        camera_id: str,
+        source: str,
+        title: str | None,
+        started_at_utc_ns: int,
+    ) -> None:
+        """Starts a capture window and closes any previous one for the source."""
+
+        now = _utc_now()
+        with closing(self._connect()) as connection:
+            with connection:
+                connection.execute(
+                    """
+                    UPDATE capture_labels
+                    SET ended_at_utc_ns = ?, updated_at = ?
+                    WHERE camera_id = ? AND source = ? AND ended_at_utc_ns IS NULL
+                    """,
+                    (started_at_utc_ns, now, camera_id, source),
+                )
+                if title is not None:
+                    connection.execute(
+                        """
+                        INSERT INTO capture_labels (
+                            camera_id, source, title, started_at_utc_ns,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (camera_id, source, title, started_at_utc_ns, now, now),
+                    )
+
+    def end_capture_label(
+        self,
+        *,
+        camera_id: str,
+        source: str,
+        ended_at_utc_ns: int,
+    ) -> None:
+        """Closes the active label window after its source stops."""
+
+        with closing(self._connect()) as connection:
+            with connection:
+                connection.execute(
+                    """
+                    UPDATE capture_labels
+                    SET ended_at_utc_ns = ?, updated_at = ?
+                    WHERE camera_id = ? AND source = ? AND ended_at_utc_ns IS NULL
+                    """,
+                    (
+                        ended_at_utc_ns,
+                        _utc_now(),
+                        camera_id,
+                        source,
+                    ),
+                )
+
+    def capture_title_for(
+        self,
+        *,
+        camera_id: str,
+        source: str,
+        captured_at_utc_ns: int | None,
+    ) -> str | None:
+        """Returns the label whose capture window contains an acquisition time."""
+
+        if captured_at_utc_ns is None or not self.path.exists():
+            return None
+
+        with closing(self._connect(readonly=True)) as connection:
+            row = connection.execute(
+                """
+                SELECT title
+                FROM capture_labels
+                WHERE camera_id = ?
+                  AND source = ?
+                  AND started_at_utc_ns <= ?
+                  AND (
+                      ended_at_utc_ns IS NULL
+                      OR ? <= ended_at_utc_ns
+                  )
+                ORDER BY started_at_utc_ns DESC
+                LIMIT 1
+                """,
+                (
+                    camera_id,
+                    source,
+                    captured_at_utc_ns,
+                    captured_at_utc_ns,
+                ),
+            ).fetchone()
+        return str(row["title"]) if row is not None else None
 
     def mark_telemetry_processed(
         self,

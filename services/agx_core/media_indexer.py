@@ -163,10 +163,16 @@ class StreamArchiveIndexer:
             metadata["end_utc_ns"] = start_utc_ns + int(
                 float(metadata["duration_s"]) * 1_000_000_000
             )
+            title = self.catalog.capture_title_for(
+                camera_id=camera_id,
+                source=STREAM_SOURCE,
+                captured_at_utc_ns=start_utc_ns,
+            )
 
             outcome = self.catalog.upsert_video(
                 camera_id=camera_id,
                 filename=path.name,
+                title=title,
                 relative_path=relative_path,
                 size_bytes=state.size,
                 sha256=sha256,

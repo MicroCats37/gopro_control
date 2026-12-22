@@ -40,13 +40,14 @@ from services.agx_core.media_storage import (
     FILENAME_PATTERN,
     catalog_path,
     media_root,
+    parse_utc_ns,
     probe_media,
     relative_media_path,
     resolve_media_path,
 )
 from services.agx_core.nx_client import NXGatewayClient
 from services.agx_core.recamera import ReCameraServiceClient
-from services.agx_core.test_stream import TestStreamController
+from services.agx_core.test_stream import TestStreamController, UnknownClipError
 from services.agx_core.pantograph import (
     PantographWorkerClient,
     PantographWorkerError,
@@ -85,6 +86,10 @@ recamera = ReCameraServiceClient()
 test_stream = TestStreamController()
 telemetry_store = InfluxStore()
 power_scheduler = PowerScheduler()
+
+GOPRO_NATIVE_SOURCE = "gopro_native"
+STREAM_CAPTURE_SOURCE = "mediamtx_stream"
+CAPTURE_TITLE_MAX_LENGTH = 200
 
 
 class PowerRequest(BaseModel):
@@ -328,6 +333,52 @@ async def _optional_json_body(request: Request) -> dict:
     return payload
 
 
+def _capture_title(payload: dict) -> str | None:
+    unexpected = set(payload).difference({"title"})
+    if unexpected:
+        raise HTTPException(
+            status_code=400,
+            detail="el cuerpo solo acepta el campo title",
+        )
+
+    value = payload.get("title")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail="title debe ser texto")
+
+    title = value.strip()
+    if len(title) > CAPTURE_TITLE_MAX_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"title no puede superar {CAPTURE_TITLE_MAX_LENGTH} caracteres",
+        )
+    return title or None
+
+
+async def _begin_capture_label(
+    camera_id: str,
+    source: str,
+    title: str | None,
+) -> None:
+    await asyncio.to_thread(
+        media_catalog().begin_capture_label,
+        camera_id=camera_id,
+        source=source,
+        title=title,
+        started_at_utc_ns=time.time_ns(),
+    )
+
+
+async def _end_capture_label(camera_id: str, source: str) -> None:
+    await asyncio.to_thread(
+        media_catalog().end_capture_label,
+        camera_id=camera_id,
+        source=source,
+        ended_at_utc_ns=time.time_ns(),
+    )
+
+
 async def _require_empty_body(request: Request) -> None:
     if (await request.body()).strip():
         raise HTTPException(
@@ -512,11 +563,40 @@ async def recamera_stop(source_id: str):
     return await _recamera_proxy("POST", f"/api/v1/recamera/{source_id}/stop")
 
 
-@app.post("/api/v1/pantograph/test-stream/start")
-async def test_stream_start():
-    """Arranca el stream de prueba (loop de ffmpeg) hacia MediaMTX."""
+@app.get("/api/v1/pantograph/test-stream/clips")
+async def test_stream_clips():
+    """Clips disponibles en el directorio de clips de prueba."""
 
-    return test_stream.start()
+    return {"clips": test_stream.clips()}
+
+
+@app.post("/api/v1/pantograph/test-stream/start")
+async def test_stream_start(request: Request):
+    """Arranca el stream de prueba (loop de ffmpeg) hacia MediaMTX.
+
+    El cuerpo es opcional: ``{"clip": "GX050235.mp4"}`` elige el clip; sin
+    cuerpo se usa ``PANTOGRAPH_TEST_CLIP`` o la fuente sintética.
+    """
+
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+
+    if not isinstance(payload, dict):
+        payload = {}
+
+    clip = payload.get("clip")
+    if clip is not None and not isinstance(clip, str):
+        raise HTTPException(status_code=400, detail="clip debe ser un string")
+
+    try:
+        return test_stream.start(clip)
+    except UnknownClipError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"clip desconocido: {exc}",
+        ) from exc
 
 
 @app.post("/api/v1/pantograph/test-stream/stop")
@@ -822,31 +902,41 @@ async def camera_battery(camera_id: str):
 
 
 @app.post("/api/v1/cameras/{camera_id}/record/start")
-async def camera_record_start(camera_id: str):
-    return await _proxy(
+async def camera_record_start(camera_id: str, request: Request):
+    title = _capture_title(await _optional_json_body(request))
+    response = await _proxy(
         "POST",
         f"/api/v1/cameras/{camera_id}/record/start",
         timeout=_start_timeout(),
     )
+    await _begin_capture_label(camera_id, GOPRO_NATIVE_SOURCE, title)
+    return response
 
 
 @app.post("/api/v1/cameras/{camera_id}/record/stop")
 async def camera_record_stop(camera_id: str):
-    return await _proxy("POST", f"/api/v1/cameras/{camera_id}/record/stop")
+    response = await _proxy("POST", f"/api/v1/cameras/{camera_id}/record/stop")
+    await _end_capture_label(camera_id, GOPRO_NATIVE_SOURCE)
+    return response
 
 
 @app.post("/api/v1/cameras/{camera_id}/stream/start")
-async def camera_stream_start(camera_id: str):
-    return await _proxy(
+async def camera_stream_start(camera_id: str, request: Request):
+    title = _capture_title(await _optional_json_body(request))
+    response = await _proxy(
         "POST",
         f"/api/v1/cameras/{camera_id}/stream/start",
         timeout=_start_timeout(),
     )
+    await _begin_capture_label(camera_id, STREAM_CAPTURE_SOURCE, title)
+    return response
 
 
 @app.post("/api/v1/cameras/{camera_id}/stream/stop")
 async def camera_stream_stop(camera_id: str):
-    return await _proxy("POST", f"/api/v1/cameras/{camera_id}/stream/stop")
+    response = await _proxy("POST", f"/api/v1/cameras/{camera_id}/stream/stop")
+    await _end_capture_label(camera_id, STREAM_CAPTURE_SOURCE)
+    return response
 
 
 @app.get("/api/v1/cameras/{camera_id}/stream/status")
@@ -903,12 +993,14 @@ async def camera_video_settings_update(camera_id: str, request: Request):
 @app.post("/api/v1/cameras/{camera_id}/presets/stream")
 async def camera_stream_preset(camera_id: str, request: Request):
     _validate_camera_id(camera_id)
-    await _require_empty_body(request)
-    return await _proxy(
+    title = _capture_title(await _optional_json_body(request))
+    response = await _proxy(
         "POST",
         f"/api/v1/cameras/{camera_id}/presets/stream",
         timeout=_start_timeout(),
     )
+    await _begin_capture_label(camera_id, STREAM_CAPTURE_SOURCE, title)
+    return response
 
 
 @app.post("/api/v1/cameras/{camera_id}/presets/recording")
@@ -1065,6 +1157,24 @@ async def receive_media(
 
     sha256 = digest.hexdigest()
     metadata = await asyncio.to_thread(probe_media, final_path)
+    captured_at_utc_ns = parse_utc_ns(
+        request.headers.get("X-GoPro-Created-At")
+    )
+    if metadata.get("start_utc_ns") is None and captured_at_utc_ns is not None:
+        metadata = dict(metadata)
+        metadata["start_utc_ns"] = captured_at_utc_ns
+        duration_s = metadata.get("duration_s")
+        if duration_s is not None:
+            metadata["end_utc_ns"] = captured_at_utc_ns + int(
+                float(duration_s) * 1_000_000_000
+            )
+
+    title = await asyncio.to_thread(
+        media_catalog().capture_title_for,
+        camera_id=camera_id,
+        source=GOPRO_NATIVE_SOURCE,
+        captured_at_utc_ns=metadata.get("start_utc_ns"),
+    )
 
     video = None
     duplicate_sha = False
@@ -1087,6 +1197,7 @@ async def receive_media(
             media_catalog().upsert_video,
             camera_id=camera_id,
             filename=filename,
+            title=title,
             relative_path=relative_path,
             size_bytes=size_bytes,
             sha256=sha256,
@@ -1128,6 +1239,7 @@ async def receive_media(
         "size_bytes": size_bytes,
         "sha256": sha256,
         "metadata": metadata,
+        "title": video.get("title") if video is not None else title,
         "video_id": video["video_id"] if video is not None else None,
         "session_id": video.get("session_id") if video is not None else None,
         "duplicate_sha": duplicate_sha,

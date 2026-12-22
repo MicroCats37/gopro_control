@@ -590,6 +590,26 @@ class GoProManager:
 
             resultados = {}
 
+            if preset_name and preset_name.startswith("recording"):
+                response = await self.gopro.http_setting.video_performance_mode.set(
+                    VideoPerformanceMode.MAXIMUM_VIDEO_PERFORMANCE
+                )
+                if not response.ok:
+                    data = getattr(response, "data", None)
+                    if hasattr(data, "model_dump"):
+                        data = data.model_dump()
+                    supported_options = (
+                        data.get("supported_options")
+                        if isinstance(data, dict)
+                        else None
+                    )
+                    raise PresetRejectedError(
+                        preset_name,
+                        "video_performance_mode",
+                        supported_options=supported_options,
+                    )
+                await asyncio.sleep(0.5)
+
             async def write_setting(field, label, setter, value):
                 response = await setter(value)
                 resultados[field] = str(response.status)
@@ -981,12 +1001,10 @@ class GoProManager:
             "recording": {
                 "resolution": "2.7k",
                 "fps": 120,
-                "hypersmooth": "high",
             },
             "recording/4k120": {
                 "resolution": "4k",
                 "fps": 120,
-                "hypersmooth": "standard",
             },
         }
         target = presets.get(preset)
@@ -1000,28 +1018,6 @@ class GoProManager:
         # Wide ya está respaldado por el enum y el mapeo de configure_video.
         if hasattr(VideoLens, "WIDE") and "wide" in self.SUPPORTED_LENSES:
             updates["lens"] = "wide"
-
-        if preset.startswith("recording"):
-            async with self.lock:
-                self._check_connection()
-                response = await self.gopro.http_setting.video_performance_mode.set(
-                    VideoPerformanceMode.MAXIMUM_VIDEO_PERFORMANCE
-                )
-                if not response.ok:
-                    data = getattr(response, "data", None)
-                    if hasattr(data, "model_dump"):
-                        data = data.model_dump()
-                    supported_options = (
-                        data.get("supported_options")
-                        if isinstance(data, dict)
-                        else None
-                    )
-                    raise PresetRejectedError(
-                        preset,
-                        "video_performance_mode",
-                        supported_options=supported_options,
-                    )
-                await asyncio.sleep(0.5)
 
         result = await self.apply_video_settings(
             updates,
@@ -1363,30 +1359,6 @@ class GoProManager:
                     timestamp before
                     timestamp after
                 """
-
-                # ---------------------------------------------
-                # Garantizar modo VIDEO
-                # ---------------------------------------------
-                preset = (
-                    await self.gopro.http_command
-                    .load_preset_group(
-                        group=(
-                            proto.EnumPresetGroup
-                            .PRESET_GROUP_ID_VIDEO
-                        )
-                    )
-                )
-
-                if not preset.ok:
-                    raise RuntimeError(
-                        "No se pudo activar VIDEO: "
-                        f"{preset.status}"
-                    )
-
-                # La GoPro necesita un pequeño tiempo para
-                # terminar de cambiar al grupo VIDEO.
-                await asyncio.sleep(0.5)
-
 
                 # ---------------------------------------------
                 # Timestamp inmediatamente antes de shutter
@@ -2662,6 +2634,7 @@ class GoProManager:
         camera_file: str,
         agx_base: str | None = None,
         chunk_size: int = 64 * 1024,
+        created_at: str | None = None,
     ) -> dict:
         """Transfiere un archivo GoPro -> NX -> AGX sin copiarlo en la NX.
 
@@ -2748,12 +2721,16 @@ class GoProManager:
                     timeout=destination_timeout,
                 ) as client:
 
+                    headers = {
+                        "Content-Type": "application/octet-stream",
+                    }
+                    if created_at:
+                        headers["X-GoPro-Created-At"] = created_at
+
                     response = await client.put(
                         destination_url,
                         content=stream_chunks(),
-                        headers={
-                            "Content-Type": "application/octet-stream",
-                        },
+                        headers=headers,
                     )
 
                 elapsed = time.monotonic() - started

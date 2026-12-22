@@ -126,6 +126,11 @@ class MediaTransferRequest(BaseModel):
     path: str = Field(
         description="Path relativo en la GoPro, p.ej. 100GOPRO/GX010673.MP4",
     )
+    created_at: str | None = Field(
+        default=None,
+        max_length=64,
+        description="Instante ISO-8601 que reportó la GoPro para el archivo",
+    )
 
 
 class PowerRequest(BaseModel):
@@ -466,6 +471,7 @@ async def camera_media_transfer(
         return await controller.transfer_media_to_agx(
             camera_id=camera_id,
             camera_file=payload.path,
+            created_at=payload.created_at,
         )
     except Exception as exc:
         raise _media_error(exc) from exc

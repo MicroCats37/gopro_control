@@ -446,15 +446,11 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         result = await camera.apply_video_preset("recording")
 
         self.assertEqual(result["applied"]["fps"], 120)
-        self.assertEqual(result["applied"]["hypersmooth"], "high")
-        self.assertEqual(result["target"]["hypersmooth"], "high")
-        self.assertEqual(
-            [
-                int(value)
-                for value in camera.gopro.http_setting.video_performance_mode.values
-            ],
-            [0],
-        )
+        self.assertEqual(result["target"], {
+            "resolution": "2.7K",
+            "fps": 120,
+            "lens": "wide",
+        })
         self.assertEqual(
             camera.configure_calls[0]["write_order"],
             ("fps", "resolution", "lens", "hypersmooth", "gps"),
@@ -468,7 +464,7 @@ class VideoSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["applied"]["resolution"], "4K")
         self.assertEqual(result["applied"]["fps"], 120)
         self.assertEqual(result["applied"]["hypersmooth"], "standard")
-        self.assertEqual(result["target"]["hypersmooth"], "standard")
+        self.assertNotIn("hypersmooth", result["target"])
 
     async def test_preset_is_idempotent_after_camera_confirms_target(self):
         camera = FakeVideoCamera()

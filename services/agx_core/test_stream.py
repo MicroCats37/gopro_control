@@ -3,6 +3,10 @@
 Sirve para probar el worker del pantógrafo por RTSP sin una GoPro conectada:
 se publica un clip en bucle (o una fuente sintética) en un path dedicado con
 ``record: no``, de modo que no ensucia el catálogo real.
+
+El clip se elige de un directorio de clips de prueba (``PANTOGRAPH_TEST_CLIPS_DIR``)
+y **siempre se publica a 1280x720**, así el worker recibe el mismo formato que
+con una cámara real sin importar la resolución del archivo original.
 """
 
 from __future__ import annotations
@@ -10,11 +14,21 @@ from __future__ import annotations
 import os
 import subprocess
 import time
+from pathlib import Path
 
 DEFAULT_RTSP_BASE = "rtsp://127.0.0.1:8554"
 DEFAULT_PATH = "gopro_test_cam1"
+DEFAULT_CLIPS_DIR = "/home/jetson/gopro_media/test_clips"
 CLIP_ENV = "PANTOGRAPH_TEST_CLIP"
+CLIPS_DIR_ENV = "PANTOGRAPH_TEST_CLIPS_DIR"
 TERMINATE_GRACE_SECONDS = 3.0
+TEST_WIDTH = 1280
+TEST_HEIGHT = 720
+TEST_FPS = 30
+
+
+class UnknownClipError(ValueError):
+    """El clip pedido no existe en el directorio de clips de prueba."""
 
 
 class TestStreamController:
@@ -26,6 +40,7 @@ class TestStreamController:
         rtsp_base: str | None = None,
         path: str | None = None,
         ffmpeg_binary: str = "ffmpeg",
+        clips_dir: str | Path | None = None,
     ) -> None:
         self._rtsp_base = (
             rtsp_base
@@ -33,8 +48,12 @@ class TestStreamController:
         ).rstrip("/")
         self._path = path or os.getenv("PANTOGRAPH_TEST_PATH", DEFAULT_PATH)
         self._ffmpeg = ffmpeg_binary
+        self._clips_dir = Path(
+            clips_dir or os.getenv(CLIPS_DIR_ENV, DEFAULT_CLIPS_DIR)
+        )
         self._process: subprocess.Popen | None = None
         self._started_at: float | None = None
+        self._clip: str | None = None
 
     @property
     def running(self) -> bool:
@@ -44,8 +63,40 @@ class TestStreamController:
     def target(self) -> str:
         return f"{self._rtsp_base}/{self._path}"
 
+    @property
+    def clips_dir(self) -> Path:
+        return self._clips_dir
+
+    def clips(self) -> list[str]:
+        """Nombres de los clips disponibles (solo el nombre, sin ruta)."""
+
+        try:
+            return sorted(
+                item.name
+                for item in self._clips_dir.glob("*.mp4")
+                if item.is_file()
+            )
+        except OSError:
+            return []
+
+    def resolve(self, clip: str | None) -> str | None:
+        """Valida el clip pedido y devuelve su nombre, o ``None`` (sintético).
+
+        Sin ``clip`` se usa ``PANTOGRAPH_TEST_CLIP``; sin nada, fuente sintética.
+        """
+
+        if clip is None:
+            clip = os.getenv(CLIP_ENV)
+            if not clip:
+                return None
+
+        name = Path(str(clip)).name
+        if name != str(clip) or name not in self.clips():
+            raise UnknownClipError(str(clip))
+        return name
+
     def _command(self, clip: str | None) -> list[str]:
-        """El comando ffmpeg: clip en bucle o fuente sintética ``testsrc2``."""
+        """El comando ffmpeg: clip en bucle a 720p o fuente sintética."""
 
         base = [
             self._ffmpeg,
@@ -60,38 +111,45 @@ class TestStreamController:
                 "-stream_loop",
                 "-1",
                 "-i",
-                clip,
-                "-c:v",
-                "copy",
-                "-bsf:v",
-                "h264_mp4toannexb",
+                str(self._clips_dir / clip),
             ]
         else:
             source = [
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=1280x720:rate=30",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-g",
-                "30",
+                f"testsrc2=size={TEST_WIDTH}x{TEST_HEIGHT}:rate={TEST_FPS}",
             ]
 
-        return base + source + ["-an", "-f", "rtsp", self.target]
+        encode = [
+            "-vf",
+            f"scale={TEST_WIDTH}:{TEST_HEIGHT}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            str(TEST_FPS),
+            "-r",
+            str(TEST_FPS),
+        ]
+
+        return base + source + encode + ["-an", "-f", "rtsp", self.target]
 
     def start(self, clip: str | None = None) -> dict:
         if self.running:
             return self.status()
 
+        name = self.resolve(clip)
         self._process = subprocess.Popen(
-            self._command(clip or os.getenv(CLIP_ENV)),
+            self._command(name),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        self._clip = name
         self._started_at = time.monotonic()
         return self.status()
 
@@ -114,6 +172,7 @@ class TestStreamController:
             "pid": self._process.pid if self.running else None,
             "path": self._path,
             "rtsp_url": self.target,
-            "clip": os.getenv(CLIP_ENV),
+            "clip": self._clip,
+            "clips_dir": str(self._clips_dir),
             "started_at": self._started_at,
         }
