@@ -423,12 +423,18 @@ class MediaCatalog:
         source: str,
         captured_at_utc_ns: int | None,
     ) -> str | None:
-        """Returns the label whose capture window contains an acquisition time."""
+        """Returns the label whose capture window contains an acquisition time.
 
-        if captured_at_utc_ns is None or not self.path.exists():
+        The connection is writable on purpose: an existing catalog written
+        before capture labels has no ``capture_labels`` table, and the
+        migration only runs on a writable connection. A read-only lookup would
+        raise and stall the stream indexer until the first write.
+        """
+
+        if captured_at_utc_ns is None:
             return None
 
-        with closing(self._connect(readonly=True)) as connection:
+        with closing(self._connect()) as connection:
             row = connection.execute(
                 """
                 SELECT title
