@@ -28,6 +28,7 @@ def main() -> None:
             "none",
             "kornia-gradient-orientation",
             "kornia-contact-strip",
+            "kornia-double-edge",
         ],
     )
     args = parser.parse_args()

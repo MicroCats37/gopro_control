@@ -36,6 +36,49 @@ from services.pantograph_worker.worker import PantographWorker, WorkerSource
 
 DETECTOR_ENV = "PANTOGRAPH_DETECTOR"
 SOURCE_FILE_ENV = "PANTOGRAPH_SOURCE_FILE"
+DOUBLE_EDGE_THICKNESS_ENV = "PANTOGRAPH_DOUBLE_EDGE_THICKNESS_PX"
+DOUBLE_EDGE_TOLERANCE_ENV = "PANTOGRAPH_DOUBLE_EDGE_TOLERANCE_PX"
+DOUBLE_EDGE_MIN_SUPPORT_ENV = "PANTOGRAPH_DOUBLE_EDGE_MIN_SUPPORT"
+DOUBLE_EDGE_AMBIGUITY_ENV = "PANTOGRAPH_DOUBLE_EDGE_AMBIGUITY_MARGIN"
+
+
+def _optional_float(name: str) -> float | None:
+    """Lee un umbral opcional del entorno; vacío o inválido significa default."""
+
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"{name} no es un número: {raw!r}",
+        ) from exc
+
+
+def _detector_kwargs(detector_name: str) -> dict:
+    """Umbrales opcionales del detector de doble borde.
+
+    Los defaults del detector se mantienen si la variable no está definida, así
+    que el servicio no cambia de comportamiento por añadir esta opción.
+    """
+
+    if detector_name != "kornia-double-edge":
+        return {}
+
+    kwargs: dict = {}
+    mapping = {
+        "expected_thickness_px": DOUBLE_EDGE_THICKNESS_ENV,
+        "thickness_tolerance_px": DOUBLE_EDGE_TOLERANCE_ENV,
+        "min_support_fraction": DOUBLE_EDGE_MIN_SUPPORT_ENV,
+        "ambiguity_margin": DOUBLE_EDGE_AMBIGUITY_ENV,
+    }
+    for parameter, variable in mapping.items():
+        value = _optional_float(variable)
+        if value is not None:
+            kwargs[parameter] = value
+    return kwargs
 
 app = FastAPI(
     title="Pantograph Worker API",
@@ -167,7 +210,11 @@ def _worker(
         worker = PantographWorker(
             camera,
             source=source,
-            processor=build_processor(detector_name, calibration=loaded),
+            processor=build_processor(
+                detector_name,
+                calibration=loaded,
+                **_detector_kwargs(detector_name),
+            ),
             calibration=loaded,
             report_writer=build_report_writer(
                 camera.camera_id,
