@@ -39,6 +39,7 @@ DEFAULT_PROFILE_SLOPE_TOLERANCE = 0.10
 DEFAULT_PARALLEL_EPSILON = 0.10
 DEFAULT_MAX_CANDIDATES = 12
 DEFAULT_MAX_PROFILE_EDGES = 24
+DEFAULT_MIN_ROW_GAP = 3
 MIN_CROP_SIZE = 8
 
 
@@ -78,6 +79,7 @@ class KorniaDoubleEdgeDetector:
         parallel_epsilon: float = DEFAULT_PARALLEL_EPSILON,
         slope: float = 0.0,
         max_candidates: int = DEFAULT_MAX_CANDIDATES,
+        min_row_gap: int = DEFAULT_MIN_ROW_GAP,
     ) -> None:
         self.expected_thickness_px = self._positive(
             expected_thickness_px, "expected_thickness_px"
@@ -106,6 +108,7 @@ class KorniaDoubleEdgeDetector:
         self.parallel_epsilon = max(1e-6, float(parallel_epsilon))
         self.slope = float(slope)
         self.max_candidates = max(1, int(max_candidates))
+        self.min_row_gap = max(1, int(min_row_gap))
         self.last_diagnostics: dict[str, Any] = {}
 
     @staticmethod
@@ -287,19 +290,28 @@ class KorniaDoubleEdgeDetector:
         indices = torch.where(eligible)[0]
         if indices.numel() == 0:
             return []
-        order = torch.argsort(response[indices], descending=True)[: self.max_candidates]
-        return [
-            {
-                "row": int(index),
-                "y": float(index),
-                "polarity": polarity,
-                "response": float(response[index].item()),
-                "support": float(support[index].item()),
-                "left_support": float(left_support[index].item()),
-                "right_support": float(right_support[index].item()),
-            }
-            for index in indices[order].tolist()
-        ]
+        order = torch.argsort(response[indices], descending=True)
+
+        candidates: list[dict[str, Any]] = []
+        kept_rows: list[int] = []
+        for index in indices[order].tolist():
+            if len(candidates) >= self.max_candidates:
+                break
+            if any(abs(index - row) <= self.min_row_gap for row in kept_rows):
+                continue
+            kept_rows.append(int(index))
+            candidates.append(
+                {
+                    "row": int(index),
+                    "y": float(index),
+                    "polarity": polarity,
+                    "response": float(response[index].item()),
+                    "support": float(support[index].item()),
+                    "left_support": float(left_support[index].item()),
+                    "right_support": float(right_support[index].item()),
+                }
+            )
+        return candidates
 
     def _refine_row(self, candidate: dict[str, Any], signed: Any) -> float:
         import torch  # noqa: PLC0415 - import opcional y perezoso
