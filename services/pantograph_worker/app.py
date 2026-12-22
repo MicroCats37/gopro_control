@@ -40,6 +40,8 @@ DOUBLE_EDGE_THICKNESS_ENV = "PANTOGRAPH_DOUBLE_EDGE_THICKNESS_PX"
 DOUBLE_EDGE_TOLERANCE_ENV = "PANTOGRAPH_DOUBLE_EDGE_TOLERANCE_PX"
 DOUBLE_EDGE_MIN_SUPPORT_ENV = "PANTOGRAPH_DOUBLE_EDGE_MIN_SUPPORT"
 DOUBLE_EDGE_AMBIGUITY_ENV = "PANTOGRAPH_DOUBLE_EDGE_AMBIGUITY_MARGIN"
+DOUBLE_EDGE_STRIP_ROI_ENV = "PANTOGRAPH_DOUBLE_EDGE_STRIP_ROI"
+DOUBLE_EDGE_PROFILES_ROI_ENV = "PANTOGRAPH_DOUBLE_EDGE_PROFILES_ROI"
 
 
 def _optional_float(name: str) -> float | None:
@@ -78,6 +80,27 @@ def _detector_kwargs(detector_name: str) -> dict:
         value = _optional_float(variable)
         if value is not None:
             kwargs[parameter] = value
+    roi_mapping = {
+        "strip_roi": DOUBLE_EDGE_STRIP_ROI_ENV,
+        "profiles_roi": DOUBLE_EDGE_PROFILES_ROI_ENV,
+    }
+    for parameter, variable in roi_mapping.items():
+        raw = os.getenv(variable)
+        if not raw:
+            continue
+        try:
+            values = tuple(int(part.strip()) for part in raw.split(","))
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"{variable} debe ser x1,y1,x2,y2: {raw!r}",
+            ) from exc
+        if len(values) != 4:
+            raise HTTPException(
+                status_code=500,
+                detail=f"{variable} debe tener 4 enteros: {raw!r}",
+            )
+        kwargs[parameter] = values
     return kwargs
 
 app = FastAPI(

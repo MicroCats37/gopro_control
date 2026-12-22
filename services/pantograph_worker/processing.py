@@ -584,7 +584,10 @@ class KorniaPantographProcessor:
         calibration = self._calibration
         search_roi = calibration.roi if calibration is not None else self._search_roi
         frame_size = self._frame_size(image)
-        crop, origin = self._crop(image, frame_size, search_roi)
+        if getattr(self._detector, "uses_full_frame", False):
+            crop, origin = image, (0.0, 0.0)
+        else:
+            crop, origin = self._crop(image, frame_size, search_roi)
         detection = self._detector.detect(crop)
 
         lines = tuple(_translate_segment(line, origin) for line in detection.lines)

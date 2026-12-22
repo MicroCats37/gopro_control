@@ -60,6 +60,7 @@ class KorniaDoubleEdgeDetector:
 
     name = "kornia-double-edge"
     validated = False
+    uses_full_frame = True
 
     def __init__(
         self,
@@ -80,6 +81,8 @@ class KorniaDoubleEdgeDetector:
         slope: float = 0.0,
         max_candidates: int = DEFAULT_MAX_CANDIDATES,
         min_row_gap: int = DEFAULT_MIN_ROW_GAP,
+        strip_roi: tuple[int, int, int, int] | None = None,
+        profiles_roi: tuple[int, int, int, int] | None = None,
     ) -> None:
         self.expected_thickness_px = self._positive(
             expected_thickness_px, "expected_thickness_px"
@@ -109,6 +112,8 @@ class KorniaDoubleEdgeDetector:
         self.slope = float(slope)
         self.max_candidates = max(1, int(max_candidates))
         self.min_row_gap = max(1, int(min_row_gap))
+        self.strip_roi = strip_roi
+        self.profiles_roi = profiles_roi
         self.last_diagnostics: dict[str, Any] = {}
 
     @staticmethod
@@ -134,6 +139,25 @@ class KorniaDoubleEdgeDetector:
         if height < 1 or width < 1:
             raise ValueError(f"closing_hw debe ser positivo: {value!r}")
         return (height, width)
+
+    @staticmethod
+    def _bounds(
+        roi: tuple[int, int, int, int] | None,
+        width: int,
+        height: int,
+        name: str,
+    ) -> tuple[int, int, int, int]:
+        if roi is None:
+            return (0, 0, width, height)
+        try:
+            x1, y1, x2, y2 = (int(value) for value in roi)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} debe ser x1,y1,x2,y2: {roi!r}") from exc
+        if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+            raise ValueError(
+                f"{name} {roi!r} fuera del fotograma {width}x{height}"
+            )
+        return (x1, y1, x2, y2)
 
     def detect(self, image: Any) -> Detection:
         try:
@@ -168,8 +192,19 @@ class KorniaDoubleEdgeDetector:
         if height < MIN_CROP_SIZE or width < MIN_CROP_SIZE:
             return self._empty("el ROI es demasiado pequeño para buscar el doble borde")
 
-        signed = self._align_to_slope(gy, F)
-        pair = self._select_pair(signed, F)
+        strip_x1, strip_y1, strip_x2, strip_y2 = self._bounds(
+            self.strip_roi, width, height, "strip_roi"
+        )
+        profile_x1, profile_y1, profile_x2, profile_y2 = self._bounds(
+            self.profiles_roi, width, height, "profiles_roi"
+        )
+        if strip_y2 - strip_y1 < MIN_CROP_SIZE or strip_x2 - strip_x1 < MIN_CROP_SIZE:
+            return self._empty("strip_roi es demasiado pequeño")
+        if profile_y2 - profile_y1 < MIN_CROP_SIZE or profile_x2 - profile_x1 < MIN_CROP_SIZE:
+            return self._empty("profiles_roi es demasiado pequeño")
+
+        signed = self._align_to_slope(gy[strip_y1:strip_y2, strip_x1:strip_x2], F)
+        pair = self._select_pair(signed, F, y_offset=strip_y1)
         diagnostics: dict[str, Any] = {
             "state": pair["state"],
             "reason": pair["reason"],
@@ -181,6 +216,8 @@ class KorniaDoubleEdgeDetector:
             "score": pair["score"],
             "runner_up": pair["runner_up"],
             "margin": pair["margin"],
+            "strip_roi": [strip_x1, strip_y1, strip_x2, strip_y2],
+            "profiles_roi": [profile_x1, profile_y1, profile_x2, profile_y2],
             "profiles": {},
         }
 
@@ -188,13 +225,17 @@ class KorniaDoubleEdgeDetector:
             self.last_diagnostics = diagnostics
             return self._empty(pair["reason"])
 
-        center_x = 0.5 * (width - 1)
+        center_x = 0.5 * (strip_x1 + strip_x2 - 1)
         center_row = 0.5 * (pair["y_sup"] + pair["y_inf"])
-        upper = self._edge_line(pair["y_sup"], center_x, width)
-        lower = self._edge_line(pair["y_inf"], center_x, width)
-        strip = self._edge_line(center_row, center_x, width)
+        upper = self._edge_line(pair["y_sup"], center_x, strip_x1, strip_x2)
+        lower = self._edge_line(pair["y_inf"], center_x, strip_x1, strip_x2)
 
-        profiles = self._profile_axes(gx, F)
+        profiles = self._profile_axes(
+            gx[profile_y1:profile_y2, profile_x1:profile_x2],
+            F,
+            x_offset=profile_x1,
+            y_offset=profile_y1,
+        )
         diagnostics["profiles"] = profiles
 
         axis = self._select_axis(profiles["groups"])
@@ -205,7 +246,7 @@ class KorniaDoubleEdgeDetector:
         if axis is None:
             notes = f"{pair['reason']}; sin eje de perfil medible"
         else:
-            axis_line = self._axis_line(axis, height)
+            axis_line = self._axis_line(axis)
             if axis_line is not None:
                 lines.append(axis_line)
             contact = self._intersect(
@@ -280,6 +321,7 @@ class KorniaDoubleEdgeDetector:
         right_support: Any,
         polarity: str,
         functional: Any,
+        y_offset: int,
     ) -> list[dict[str, Any]]:
         import torch  # noqa: PLC0415 - import opcional y perezoso
 
@@ -303,7 +345,7 @@ class KorniaDoubleEdgeDetector:
             candidates.append(
                 {
                     "row": int(index),
-                    "y": float(index),
+                    "y": float(index + y_offset),
                     "polarity": polarity,
                     "response": float(response[index].item()),
                     "support": float(support[index].item()),
@@ -327,7 +369,13 @@ class KorniaDoubleEdgeDetector:
         )
         return float(low + int(torch.argmax(response).item()))
 
-    def _select_pair(self, signed: Any, functional: Any) -> dict[str, Any]:
+    def _select_pair(
+        self,
+        signed: Any,
+        functional: Any,
+        *,
+        y_offset: int,
+    ) -> dict[str, Any]:
         width = int(signed.shape[1])
         split = max(1, width // 2)
 
@@ -341,6 +389,7 @@ class KorniaDoubleEdgeDetector:
             positive_mask[:, split:].mean(dim=1),
             "+",
             functional,
+            y_offset,
         )
         negative = self._peaks(
             (-signed).clamp_min(0).mean(dim=1),
@@ -349,6 +398,7 @@ class KorniaDoubleEdgeDetector:
             negative_mask[:, split:].mean(dim=1),
             "-",
             functional,
+            y_offset,
         )
 
         edges = positive + negative
@@ -444,8 +494,8 @@ class KorniaDoubleEdgeDetector:
         lower_edge = next(
             edge for edge in edges if edge["y"] == best["y_inf"] and edge["polarity"] == best["polarities"][1]
         )
-        y_sup = self._refine_row(upper_edge, signed)
-        y_inf = self._refine_row(lower_edge, signed)
+        y_sup = self._refine_row(upper_edge, signed) + y_offset
+        y_inf = self._refine_row(lower_edge, signed) + y_offset
 
         result.update(
             {
@@ -458,12 +508,30 @@ class KorniaDoubleEdgeDetector:
         )
         return result
 
-    def _edge_line(self, row: float, center_x: float, width: int) -> LineSegment:
-        y_start = row + self.slope * (0.0 - center_x)
-        y_end = row + self.slope * ((width - 1) - center_x)
-        return LineSegment(x1=0.0, y1=float(y_start), x2=float(width - 1), y2=float(y_end))
+    def _edge_line(
+        self,
+        row: float,
+        center_x: float,
+        x_start: int,
+        x_end: int,
+    ) -> LineSegment:
+        y_start = row + self.slope * (x_start - center_x)
+        y_end = row + self.slope * ((x_end - 1) - center_x)
+        return LineSegment(
+            x1=float(x_start),
+            y1=float(y_start),
+            x2=float(x_end - 1),
+            y2=float(y_end),
+        )
 
-    def _fit_profile_edge(self, gx: Any, peak_x: int) -> dict[str, Any] | None:
+    def _fit_profile_edge(
+        self,
+        gx: Any,
+        peak_x: int,
+        *,
+        x_offset: int,
+        y_offset: int,
+    ) -> dict[str, Any] | None:
         import torch  # noqa: PLC0415 - import opcional y perezoso
 
         radius = 3
@@ -477,8 +545,8 @@ class KorniaDoubleEdgeDetector:
             return None
 
         support = float(valid.float().mean().item())
-        rows = torch.where(valid)[0].to(torch.float32)
-        columns = offsets[valid].to(torch.float32) + low
+        rows = torch.where(valid)[0].to(torch.float32) + y_offset
+        columns = offsets[valid].to(torch.float32) + low + x_offset
         centered_rows = rows - rows.mean()
         denominator = centered_rows.square().sum().clamp_min(1e-6)
         edge_slope = (centered_rows * (columns - columns.mean())).sum() / denominator
@@ -493,10 +561,17 @@ class KorniaDoubleEdgeDetector:
             "polarity": polarity,
             "y_min": float(rows.min().item()),
             "y_max": float(rows.max().item()),
-            "x_peak": float(peak_x),
+            "x_peak": float(peak_x + x_offset),
         }
 
-    def _profile_axes(self, gx: Any, functional: Any) -> dict[str, Any]:
+    def _profile_axes(
+        self,
+        gx: Any,
+        functional: Any,
+        *,
+        x_offset: int,
+        y_offset: int,
+    ) -> dict[str, Any]:
         import torch  # noqa: PLC0415 - import opcional y perezoso
 
         magnitude = gx.abs()
@@ -513,7 +588,12 @@ class KorniaDoubleEdgeDetector:
 
         edges: list[dict[str, Any]] = []
         for peak_x in sorted(indices.tolist()):
-            fitted = self._fit_profile_edge(gx, peak_x)
+            fitted = self._fit_profile_edge(
+                gx,
+                peak_x,
+                x_offset=x_offset,
+                y_offset=y_offset,
+            )
             if fitted is not None and fitted["support"] >= self.profile_min_support_fraction:
                 edges.append(fitted)
         edges.sort(key=lambda edge: edge["x_peak"])
@@ -521,7 +601,7 @@ class KorniaDoubleEdgeDetector:
         groups: list[dict[str, Any]] = []
         rejections: list[dict[str, Any]] = []
         used: set[int] = set()
-        y_eval = 0.5 * (int(gx.shape[0]) - 1)
+        y_eval = 0.5 * (2 * y_offset + int(gx.shape[0]) - 1)
 
         for index in range(len(edges) - 1):
             left, right = edges[index], edges[index + 1]
@@ -561,7 +641,7 @@ class KorniaDoubleEdgeDetector:
             return None
         return max(groups, key=lambda group: (group["support"], -abs(group["b"])))
 
-    def _axis_line(self, axis: dict[str, Any], height: int) -> LineSegment | None:
+    def _axis_line(self, axis: dict[str, Any]) -> LineSegment | None:
         y_start = axis["y_min"]
         y_end = axis["y_max"]
         if y_end <= y_start:
