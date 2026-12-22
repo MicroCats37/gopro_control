@@ -41,6 +41,22 @@ def _synthetic_frame(
     return image
 
 
+def _two_bar_frame(
+    *,
+    height: int = 200,
+    width: int = 320,
+    first_top: int = 40,
+    second_top: int = 120,
+    thickness: int = 37,
+) -> "torch.Tensor":
+    """Dos patines del mismo espesor: dos parejas válidas que compiten."""
+
+    image = torch.zeros((1, 3, height, width), dtype=torch.uint8)
+    image[:, :, first_top : first_top + thickness, :] = 220
+    image[:, :, second_top : second_top + thickness, :] = 220
+    return image
+
+
 @unittest.skipUnless(HAS_KORNIA, "torch/kornia no están instalados en este entorno")
 class DoubleEdgeDetectionTests(unittest.TestCase):
     def _detector(self, **kwargs):
@@ -79,14 +95,11 @@ class DoubleEdgeDetectionTests(unittest.TestCase):
         self.assertIn("pareja", detection.notes)
 
     def test_ambiguous_pairs_are_rejected(self):
-        detector = self._detector(
-            expected_thickness_px=37.0,
-            thickness_tolerance_px=40.0,
-            ambiguity_margin=0.9,
-        )
-        detection = detector.detect(_synthetic_frame())
+        detector = self._detector(ambiguity_margin=0.9)
+        detection = detector.detect(_two_bar_frame())
 
         self.assertEqual(detector.last_diagnostics["state"], "INDETERMINATE")
+        self.assertIn("ambigüedad", detector.last_diagnostics["reason"])
         self.assertEqual(detection.confidence, 0.0)
 
     def test_invalid_parameters_are_rejected(self):
