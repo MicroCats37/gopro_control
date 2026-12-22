@@ -379,6 +379,28 @@ async def _end_capture_label(camera_id: str, source: str) -> None:
     )
 
 
+async def _start_capture(
+    camera_id: str,
+    source: str,
+    title: str | None,
+    action,
+):
+    """Runs a start command inside a capture-label window.
+
+    The window opens **before** the command: the camera stamps its file when
+    the shutter opens, while the command is still travelling, so a window
+    opened after the answer would never contain the recording. A command that
+    fails closes the window again, so a later video cannot inherit its label.
+    """
+
+    await _begin_capture_label(camera_id, source, title)
+    try:
+        return await action()
+    except BaseException:
+        await _end_capture_label(camera_id, source)
+        raise
+
+
 async def _require_empty_body(request: Request) -> None:
     if (await request.body()).strip():
         raise HTTPException(
@@ -548,19 +570,31 @@ async def recamera_status(source_id: str):
 
 
 @app.post("/api/v1/recamera/{source_id}/start")
-async def recamera_start(source_id: str):
+async def recamera_start(source_id: str, request: Request):
     _validate_recamera_source_id(source_id)
-    return await _recamera_proxy(
-        "POST",
-        f"/api/v1/recamera/{source_id}/start",
-        timeout=30.0,
+    title = _capture_title(await _optional_json_body(request))
+
+    async def action():
+        return await _recamera_proxy(
+            "POST",
+            f"/api/v1/recamera/{source_id}/start",
+            timeout=30.0,
+        )
+
+    return await _start_capture(
+        source_id,
+        STREAM_CAPTURE_SOURCE,
+        title,
+        action,
     )
 
 
 @app.post("/api/v1/recamera/{source_id}/stop")
 async def recamera_stop(source_id: str):
     _validate_recamera_source_id(source_id)
-    return await _recamera_proxy("POST", f"/api/v1/recamera/{source_id}/stop")
+    response = await _recamera_proxy("POST", f"/api/v1/recamera/{source_id}/stop")
+    await _end_capture_label(source_id, STREAM_CAPTURE_SOURCE)
+    return response
 
 
 @app.get("/api/v1/pantograph/test-stream/clips")
@@ -904,13 +938,20 @@ async def camera_battery(camera_id: str):
 @app.post("/api/v1/cameras/{camera_id}/record/start")
 async def camera_record_start(camera_id: str, request: Request):
     title = _capture_title(await _optional_json_body(request))
-    response = await _proxy(
-        "POST",
-        f"/api/v1/cameras/{camera_id}/record/start",
-        timeout=_start_timeout(),
+
+    async def action():
+        return await _proxy(
+            "POST",
+            f"/api/v1/cameras/{camera_id}/record/start",
+            timeout=_start_timeout(),
+        )
+
+    return await _start_capture(
+        camera_id,
+        GOPRO_NATIVE_SOURCE,
+        title,
+        action,
     )
-    await _begin_capture_label(camera_id, GOPRO_NATIVE_SOURCE, title)
-    return response
 
 
 @app.post("/api/v1/cameras/{camera_id}/record/stop")
@@ -923,13 +964,20 @@ async def camera_record_stop(camera_id: str):
 @app.post("/api/v1/cameras/{camera_id}/stream/start")
 async def camera_stream_start(camera_id: str, request: Request):
     title = _capture_title(await _optional_json_body(request))
-    response = await _proxy(
-        "POST",
-        f"/api/v1/cameras/{camera_id}/stream/start",
-        timeout=_start_timeout(),
+
+    async def action():
+        return await _proxy(
+            "POST",
+            f"/api/v1/cameras/{camera_id}/stream/start",
+            timeout=_start_timeout(),
+        )
+
+    return await _start_capture(
+        camera_id,
+        STREAM_CAPTURE_SOURCE,
+        title,
+        action,
     )
-    await _begin_capture_label(camera_id, STREAM_CAPTURE_SOURCE, title)
-    return response
 
 
 @app.post("/api/v1/cameras/{camera_id}/stream/stop")
@@ -994,13 +1042,20 @@ async def camera_video_settings_update(camera_id: str, request: Request):
 async def camera_stream_preset(camera_id: str, request: Request):
     _validate_camera_id(camera_id)
     title = _capture_title(await _optional_json_body(request))
-    response = await _proxy(
-        "POST",
-        f"/api/v1/cameras/{camera_id}/presets/stream",
-        timeout=_start_timeout(),
+
+    async def action():
+        return await _proxy(
+            "POST",
+            f"/api/v1/cameras/{camera_id}/presets/stream",
+            timeout=_start_timeout(),
+        )
+
+    return await _start_capture(
+        camera_id,
+        STREAM_CAPTURE_SOURCE,
+        title,
+        action,
     )
-    await _begin_capture_label(camera_id, STREAM_CAPTURE_SOURCE, title)
-    return response
 
 
 @app.post("/api/v1/cameras/{camera_id}/presets/recording")

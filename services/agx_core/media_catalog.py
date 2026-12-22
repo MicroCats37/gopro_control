@@ -434,6 +434,12 @@ class MediaCatalog:
         if captured_at_utc_ns is None:
             return None
 
+        # A camera keeps sealing its file for a moment after the operator
+        # presses stop, and the two clocks can differ by a few seconds. The
+        # grace period keeps a capture that ended at the very last frame
+        # inside its own window instead of losing its label.
+        grace_ns = 60 * 1_000_000_000
+
         with closing(self._connect()) as connection:
             row = connection.execute(
                 """
@@ -444,7 +450,7 @@ class MediaCatalog:
                   AND started_at_utc_ns <= ?
                   AND (
                       ended_at_utc_ns IS NULL
-                      OR ? <= ended_at_utc_ns
+                      OR ? <= ended_at_utc_ns + ?
                   )
                 ORDER BY started_at_utc_ns DESC
                 LIMIT 1
@@ -454,6 +460,7 @@ class MediaCatalog:
                     source,
                     captured_at_utc_ns,
                     captured_at_utc_ns,
+                    grace_ns,
                 ),
             ).fetchone()
         return str(row["title"]) if row is not None else None
