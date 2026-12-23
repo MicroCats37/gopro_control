@@ -31,11 +31,33 @@ DEFAULT_GRADIENT_THRESHOLD = 0.08
 DEFAULT_MIN_SUPPORT_FRACTION = 0.20
 DEFAULT_AMBIGUITY_MARGIN = 0.05
 DEFAULT_MIN_PAIR_SCORE = 0.60
-DEFAULT_CLOSING_HW = (1, 9)
+DEFAULT_CLOSING_HW = (1, 15)
+DEFAULT_DARK_CONTRAST_REFERENCE = 0.04
+DEFAULT_TEMPORAL_MAX_JUMP_PX = 12.0
+DEFAULT_TEMPORAL_WEIGHT = 0.20
+DEFAULT_TEMPORAL_RESET_AFTER_MISSES = 5
 DEFAULT_PROFILE_GRADIENT_THRESHOLD = 0.06
 DEFAULT_PROFILE_MIN_SUPPORT_FRACTION = 0.25
-DEFAULT_PROFILE_PAIR_MAX_GAP_PX = 18.0
+DEFAULT_PROFILE_PAIR_MAX_GAP_PX = 56.0
 DEFAULT_PROFILE_SLOPE_TOLERANCE = 0.10
+DEFAULT_PROFILE_AXIS_MAX_DISTANCE_PX = 160.0
+DEFAULT_PROFILE_AXIS_DISTANCE_WEIGHT = 0.25
+DEFAULT_DARK_MASK_CONTRAST = 1.5
+DEFAULT_DARK_MASK_THRESHOLD = 0.75
+DEFAULT_DARK_MASK_GAUSSIAN_HW = (9, 9)
+DEFAULT_DARK_MASK_GAUSSIAN_SIGMA = (2.5, 2.5)
+DEFAULT_DARK_MASK_MERGE_THRESHOLD = 0.35
+DEFAULT_DARK_MASK_CLOSING_HW = (11, 5)
+DEFAULT_DARK_MASK_OPENING_HW = (3, 3)
+DEFAULT_DARK_BLOCK_MIN_COLUMN_SUPPORT = 0.14
+DEFAULT_DARK_BLOCK_MIN_SPAN_PX = 32.0
+DEFAULT_DARK_BLOCK_MAX_WIDTH_PX = 48
+DEFAULT_DARK_BLOCK_CONTACT_TOLERANCE_PX = 12
+DEFAULT_DARK_BLOCK_MAX_SLOPE = 0.35
+DEFAULT_DARK_BLOCK_MIN_ASPECT = 1.75
+DEFAULT_DARK_BLOCK_MIN_CONTINUITY = 0.65
+DEFAULT_DARK_BLOCK_PAIR_MAX_GAP_PX = 72.0
+DEFAULT_DARK_BLOCK_PAIR_SLOPE_TOLERANCE = 0.12
 DEFAULT_PARALLEL_EPSILON = 0.10
 DEFAULT_MAX_CANDIDATES = 12
 DEFAULT_MAX_PROFILE_EDGES = 24
@@ -73,16 +95,21 @@ class KorniaDoubleEdgeDetector:
         min_pair_score: float = DEFAULT_MIN_PAIR_SCORE,
         closing_hw: tuple[int, int] = DEFAULT_CLOSING_HW,
         closing_enabled: bool = True,
+        dark_contrast_reference: float = DEFAULT_DARK_CONTRAST_REFERENCE,
+        temporal_max_jump_px: float = DEFAULT_TEMPORAL_MAX_JUMP_PX,
+        temporal_weight: float = DEFAULT_TEMPORAL_WEIGHT,
+        temporal_reset_after_misses: int = DEFAULT_TEMPORAL_RESET_AFTER_MISSES,
         profile_gradient_threshold: float = DEFAULT_PROFILE_GRADIENT_THRESHOLD,
         profile_min_support_fraction: float = DEFAULT_PROFILE_MIN_SUPPORT_FRACTION,
         profile_pair_max_gap_px: float = DEFAULT_PROFILE_PAIR_MAX_GAP_PX,
         profile_slope_tolerance: float = DEFAULT_PROFILE_SLOPE_TOLERANCE,
+        profile_axis_max_distance_px: float = DEFAULT_PROFILE_AXIS_MAX_DISTANCE_PX,
+        profile_axis_distance_weight: float = DEFAULT_PROFILE_AXIS_DISTANCE_WEIGHT,
         parallel_epsilon: float = DEFAULT_PARALLEL_EPSILON,
         slope: float = 0.0,
         max_candidates: int = DEFAULT_MAX_CANDIDATES,
         min_row_gap: int = DEFAULT_MIN_ROW_GAP,
         strip_roi: tuple[int, int, int, int] | None = None,
-        profiles_roi: tuple[int, int, int, int] | None = None,
     ) -> None:
         self.expected_thickness_px = self._positive(
             expected_thickness_px, "expected_thickness_px"
@@ -98,6 +125,16 @@ class KorniaDoubleEdgeDetector:
         self.min_pair_score = self._fraction(min_pair_score, "min_pair_score")
         self.closing_hw = self._kernel(closing_hw)
         self.closing_enabled = bool(closing_enabled)
+        self.dark_contrast_reference = self._positive(
+            dark_contrast_reference, "dark_contrast_reference"
+        )
+        self.temporal_max_jump_px = self._positive(
+            temporal_max_jump_px, "temporal_max_jump_px"
+        )
+        self.temporal_weight = float(temporal_weight)
+        if not 0.0 <= self.temporal_weight <= 1.0:
+            raise ValueError(f"temporal_weight debe estar en [0, 1]: {temporal_weight!r}")
+        self.temporal_reset_after_misses = max(1, int(temporal_reset_after_misses))
         self.profile_gradient_threshold = self._positive(
             profile_gradient_threshold, "profile_gradient_threshold"
         )
@@ -108,13 +145,38 @@ class KorniaDoubleEdgeDetector:
             profile_pair_max_gap_px, "profile_pair_max_gap_px"
         )
         self.profile_slope_tolerance = max(0.0, float(profile_slope_tolerance))
+        self.profile_axis_max_distance_px = self._positive(
+            profile_axis_max_distance_px, "profile_axis_max_distance_px"
+        )
+        self.profile_axis_distance_weight = max(
+            0.0, float(profile_axis_distance_weight)
+        )
         self.parallel_epsilon = max(1e-6, float(parallel_epsilon))
         self.slope = float(slope)
         self.max_candidates = max(1, int(max_candidates))
         self.min_row_gap = max(1, int(min_row_gap))
         self.strip_roi = strip_roi
-        self.profiles_roi = profiles_roi
         self.last_diagnostics: dict[str, Any] = {}
+        self.reset()
+
+    def reset(self) -> None:
+        """Olvida la geometría temporal al cambiar o reconectar la fuente."""
+
+        self._previous_center_y: float | None = None
+        self._previous_axis_x: float | None = None
+        self._temporal_misses = 0
+        self._profile_misses = 0
+
+    def _record_temporal_miss(self) -> None:
+        self._temporal_misses += 1
+        if self._temporal_misses >= self.temporal_reset_after_misses:
+            self.reset()
+
+    def _record_profile_miss(self) -> None:
+        self._profile_misses += 1
+        if self._profile_misses >= self.temporal_reset_after_misses:
+            self._previous_axis_x = None
+            self._profile_misses = 0
 
     @staticmethod
     def _positive(value: Any, name: str) -> float:
@@ -162,7 +224,6 @@ class KorniaDoubleEdgeDetector:
     def detect(self, image: Any) -> Detection:
         try:
             import kornia  # noqa: PLC0415 - import opcional y perezoso
-            import torch  # noqa: PLC0415 - import opcional y perezoso
             import torch.nn.functional as F  # noqa: PLC0415 - import opcional y perezoso
         except ImportError as exc:  # pragma: no cover - depende del entorno
             raise ProcessingBackendUnavailableError(
@@ -195,16 +256,17 @@ class KorniaDoubleEdgeDetector:
         strip_x1, strip_y1, strip_x2, strip_y2 = self._bounds(
             self.strip_roi, width, height, "strip_roi"
         )
-        profile_x1, profile_y1, profile_x2, profile_y2 = self._bounds(
-            self.profiles_roi, width, height, "profiles_roi"
-        )
         if strip_y2 - strip_y1 < MIN_CROP_SIZE or strip_x2 - strip_x1 < MIN_CROP_SIZE:
             return self._empty("strip_roi es demasiado pequeño")
-        if profile_y2 - profile_y1 < MIN_CROP_SIZE or profile_x2 - profile_x1 < MIN_CROP_SIZE:
-            return self._empty("profiles_roi es demasiado pequeño")
 
+        strip_gray = gray[0, 0, strip_y1:strip_y2, strip_x1:strip_x2]
         signed = self._align_to_slope(gy[strip_y1:strip_y2, strip_x1:strip_x2], F)
-        pair = self._select_pair(signed, F, y_offset=strip_y1)
+        pair = self._select_pair(
+            signed,
+            F,
+            y_offset=strip_y1,
+            intensity=strip_gray,
+        )
         diagnostics: dict[str, Any] = {
             "state": pair["state"],
             "reason": pair["reason"],
@@ -217,7 +279,6 @@ class KorniaDoubleEdgeDetector:
             "runner_up": pair["runner_up"],
             "margin": pair["margin"],
             "strip_roi": [strip_x1, strip_y1, strip_x2, strip_y2],
-            "profiles_roi": [profile_x1, profile_y1, profile_x2, profile_y2],
             "profiles": {},
         }
 
@@ -227,40 +288,77 @@ class KorniaDoubleEdgeDetector:
 
         center_x = 0.5 * (strip_x1 + strip_x2 - 1)
         center_row = 0.5 * (pair["y_sup"] + pair["y_inf"])
+        profile_y2 = min(
+            height,
+            round(center_row) + DEFAULT_DARK_BLOCK_CONTACT_TOLERANCE_PX + 1,
+        )
+        diagnostics["profile_search"] = [0, 0, width, profile_y2]
         upper = self._edge_line(pair["y_sup"], center_x, strip_x1, strip_x2)
         lower = self._edge_line(pair["y_inf"], center_x, strip_x1, strip_x2)
 
         profiles = self._profile_axes(
-            gx[profile_y1:profile_y2, profile_x1:profile_x2],
+            gx[:profile_y2, :],
             F,
-            x_offset=profile_x1,
-            y_offset=profile_y1,
+            x_offset=0,
+            y_offset=0,
         )
         diagnostics["profiles"] = profiles
 
-        axis = self._select_axis(profiles["groups"])
+        signed_axis = self._select_axis(
+            profiles["groups"],
+            target_x=center_x,
+            contact_y=center_row,
+            contact_x_bounds=(float(strip_x1), float(strip_x2 - 1)),
+        )
         lines: list[LineSegment] = [upper, lower]
-        contact: Point | None = None
+        axis = signed_axis
+        contact = (
+            self._intersect(center_row, center_x, axis, width, height)
+            if axis is not None
+            else None
+        )
+        axis_source = "signed_edges" if contact is not None else None
         notes = pair["reason"]
 
-        if axis is None:
-            notes = f"{pair['reason']}; sin eje de perfil medible"
+        if contact is None:
+            dark_block = self._dark_block_axis(
+                gray[0, 0, :profile_y2, :],
+                contact_y=center_row,
+                strip_y_top=pair["y_sup"],
+                target_x=center_x,
+                contact_x_bounds=(float(strip_x1), float(strip_x2 - 1)),
+            )
+            profiles["dark_block"] = dark_block
+            axis = dark_block["selected"]
+            contact = (
+                self._intersect(center_row, center_x, axis, width, height)
+                if axis is not None
+                else None
+            )
+            if contact is not None:
+                axis_source = "dark_block"
+
+        if contact is None:
+            signed_reason = (
+                "sin pareja de aristas de perfil"
+                if signed_axis is None
+                else "intersección de aristas fuera del soporte"
+            )
+            fallback_reason = profiles.get("dark_block", {}).get(
+                "reason", "fallback no ejecutado"
+            )
+            notes = f"{pair['reason']}; {signed_reason}; {fallback_reason}"
+            self._record_profile_miss()
         else:
             axis_line = self._axis_line(axis)
             if axis_line is not None:
                 lines.append(axis_line)
-            contact = self._intersect(
-                center_row,
-                center_x,
-                axis,
-                width,
-                height,
-            )
-            if contact is None:
-                notes = f"{pair['reason']}; la intersección con el perfil queda fuera del ROI"
+            self._previous_axis_x = contact[0]
+            self._profile_misses = 0
 
         confidence = self._confidence(pair["score"], axis)
         diagnostics["contact"] = contact
+        diagnostics["axis_source"] = axis_source
         diagnostics["confidence"] = confidence
         self.last_diagnostics = diagnostics
 
@@ -375,9 +473,23 @@ class KorniaDoubleEdgeDetector:
         functional: Any,
         *,
         y_offset: int,
+        intensity: Any,
     ) -> dict[str, Any]:
         width = int(signed.shape[1])
         split = max(1, width // 2)
+        row_intensity = intensity.mean(dim=1).tolist()
+        intensity_prefix = [0.0]
+        for value in row_intensity:
+            intensity_prefix.append(intensity_prefix[-1] + float(value))
+
+        def band_mean(start: int, end: int) -> tuple[float, int]:
+            start = max(0, min(len(row_intensity), start))
+            end = max(start, min(len(row_intensity), end))
+            count = end - start
+            if not count:
+                return (0.0, 0)
+            total = intensity_prefix[end] - intensity_prefix[start]
+            return (total / count, count)
 
         positive_mask = self._close((signed >= self.gradient_threshold).float())
         negative_mask = self._close((signed <= -self.gradient_threshold).float())
@@ -435,16 +547,37 @@ class KorniaDoubleEdgeDetector:
                     lower["left_support"],
                     lower["right_support"],
                 )
-                score = (
+                base_score = (
                     0.55 * max(0.0, 1.0 - error / tolerance)
                     + 0.45 * min(1.0, support_score / max(required, 1e-6))
                 )
+
+                upper_row = int(upper["row"])
+                lower_row = int(lower["row"])
+                interior_mean, interior_rows = band_mean(upper_row + 1, lower_row)
+                above_mean, above_rows = band_mean(upper_row - 4, upper_row)
+                below_mean, below_rows = band_mean(lower_row + 1, lower_row + 5)
+                exterior_rows = above_rows + below_rows
+                exterior_mean = (
+                    (above_mean * above_rows + below_mean * below_rows) / exterior_rows
+                    if exterior_rows
+                    else interior_mean
+                )
+                if not interior_rows:
+                    interior_mean = exterior_mean
+                dark_contrast = max(0.0, exterior_mean - interior_mean)
+                dark_score = min(1.0, dark_contrast / self.dark_contrast_reference)
+                score = 0.80 * base_score + 0.20 * dark_score
                 item = {
                     "y_sup": upper["y"],
                     "y_inf": lower["y"],
                     "polarities": f"{upper['polarity']}{lower['polarity']}",
                     "thickness": observed,
                     "score": score,
+                    "base_score": base_score,
+                    "interior_mean": interior_mean,
+                    "exterior_mean": exterior_mean,
+                    "dark_contrast": dark_contrast,
                     "status": "ACCEPTED" if not reasons else "REJECTED",
                     "reasons": reasons,
                 }
@@ -452,7 +585,23 @@ class KorniaDoubleEdgeDetector:
                 if not reasons:
                     valid.append(item)
 
-        valid.sort(key=lambda item: item["score"], reverse=True)
+        for item in valid:
+            center_y = 0.5 * (item["y_sup"] + item["y_inf"])
+            temporal_distance = (
+                None
+                if self._previous_center_y is None
+                else abs(center_y - self._previous_center_y)
+            )
+            temporal_score = (
+                0.0
+                if temporal_distance is None
+                else max(0.0, 1.0 - temporal_distance / self.temporal_max_jump_px)
+            )
+            item["temporal_distance"] = temporal_distance
+            item["temporal_score"] = temporal_score
+            item["selection_score"] = item["score"] + self.temporal_weight * temporal_score
+
+        valid.sort(key=lambda item: item["selection_score"], reverse=True)
         result: dict[str, Any] = {
             "state": "INDETERMINATE",
             "reason": "no hay pareja de bordes opuestos geométricamente válida",
@@ -467,12 +616,18 @@ class KorniaDoubleEdgeDetector:
         }
 
         if not valid:
+            self._record_temporal_miss()
             return result
 
         best = valid[0]
-        runner_up = valid[1]["score"] if len(valid) > 1 else None
-        margin = float("inf") if runner_up is None else best["score"] - runner_up
+        runner_up = valid[1]["selection_score"] if len(valid) > 1 else None
+        margin = (
+            float("inf")
+            if runner_up is None
+            else best["selection_score"] - runner_up
+        )
         result["score"] = best["score"]
+        result["selection_score"] = best["selection_score"]
         result["runner_up"] = runner_up
         result["margin"] = margin
 
@@ -480,12 +635,14 @@ class KorniaDoubleEdgeDetector:
             result["reason"] = (
                 f"mejor pareja {best['score']:.3f} por debajo de {self.min_pair_score:.3f}"
             )
+            self._record_temporal_miss()
             return result
 
         if margin < self.ambiguity_margin:
             result["reason"] = (
                 f"margen de ambigüedad {margin:.3f} por debajo de {self.ambiguity_margin:.3f}"
             )
+            self._record_temporal_miss()
             return result
 
         upper_edge = next(
@@ -496,6 +653,8 @@ class KorniaDoubleEdgeDetector:
         )
         y_sup = self._refine_row(upper_edge, signed) + y_offset
         y_inf = self._refine_row(lower_edge, signed) + y_offset
+        self._previous_center_y = 0.5 * (y_sup + y_inf)
+        self._temporal_misses = 0
 
         result.update(
             {
@@ -635,11 +794,368 @@ class KorniaDoubleEdgeDetector:
 
         return {"edges": edges, "groups": groups, "rejections": rejections}
 
-    @staticmethod
-    def _select_axis(groups: list[dict[str, Any]]) -> dict[str, Any] | None:
+    def _dark_block_axis(
+        self,
+        gray: Any,
+        *,
+        contact_y: float,
+        strip_y_top: float,
+        target_x: float,
+        contact_x_bounds: tuple[float, float],
+    ) -> dict[str, Any]:
+        """Segmenta y ajusta uno o dos perfiles oscuros sobre el patín."""
+
+        import kornia  # noqa: PLC0415 - import opcional y perezoso
+        import torch  # noqa: PLC0415 - import opcional y perezoso
+        import torch.nn.functional as F  # noqa: PLC0415 - import opcional y perezoso
+
+        contact_row = round(contact_y)
+        analysis_height = min(
+            int(gray.shape[0]),
+            contact_row + DEFAULT_DARK_BLOCK_CONTACT_TOLERANCE_PX + 1,
+        )
+        support_bottom = min(analysis_height, max(1, round(strip_y_top)))
+        result: dict[str, Any] = {
+            "state": "UNAVAILABLE",
+            "reason": "sin bloque oscuro vertical plausible",
+            "pipeline": {},
+            "strips": [],
+            "pairs": [],
+            "candidates": [],
+            "rejections": [],
+            "selected": None,
+        }
+        if support_bottom < DEFAULT_DARK_BLOCK_MIN_SPAN_PX:
+            result["reason"] = "tramo vertical insuficiente sobre el contacto"
+            return result
+
+        crop = gray[:analysis_height][None, None]
+        inverted = 1.0 - crop
+        contrast = kornia.enhance.adjust_contrast(
+            inverted,
+            DEFAULT_DARK_MASK_CONTRAST,
+        )
+        binary = (contrast > DEFAULT_DARK_MASK_THRESHOLD).float()
+        blurred = kornia.filters.gaussian_blur2d(
+            binary,
+            DEFAULT_DARK_MASK_GAUSSIAN_HW,
+            DEFAULT_DARK_MASK_GAUSSIAN_SIGMA,
+        )
+        merged = (blurred > DEFAULT_DARK_MASK_MERGE_THRESHOLD).float()
+        close_kernel = torch.ones(
+            DEFAULT_DARK_MASK_CLOSING_HW,
+            dtype=merged.dtype,
+            device=merged.device,
+        )
+        closed = kornia.morphology.closing(merged, close_kernel)
+        open_kernel = torch.ones(
+            DEFAULT_DARK_MASK_OPENING_HW,
+            dtype=closed.dtype,
+            device=closed.device,
+        )
+        opened = kornia.morphology.opening(closed, open_kernel)
+        mask = opened[0, 0]
+        result["pipeline"] = {
+            "analysis_height": analysis_height,
+            "support_bottom": support_bottom,
+            "binary_fraction": float(binary.mean().item()),
+            "merged_fraction": float(merged.mean().item()),
+            "closed_fraction": float(closed.mean().item()),
+            "opened_fraction": float(opened.mean().item()),
+        }
+
+        vertical_mask = mask[:support_bottom]
+        column_support = vertical_mask.mean(dim=0)
+        smoothed_support = F.avg_pool1d(
+            column_support[None, None], kernel_size=5, stride=1, padding=2
+        )[0, 0]
+        eligible_columns = torch.where(
+            smoothed_support >= DEFAULT_DARK_BLOCK_MIN_COLUMN_SUPPORT
+        )[0].to("cpu").tolist()
+        if not eligible_columns:
+            result["reason"] = "la máscara procesada no tiene soporte vertical"
+            return result
+
+        runs: list[tuple[int, int]] = []
+        start = previous = int(eligible_columns[0])
+        for column in eligible_columns[1:]:
+            column = int(column)
+            if column - previous > 4:
+                runs.append((start, previous))
+                start = column
+            previous = column
+        runs.append((start, previous))
+
+        strips: list[dict[str, Any]] = []
+
+        for start, end in runs:
+            reasons: list[str] = []
+            block_width = end - start + 1
+            if not 2 <= block_width <= DEFAULT_DARK_BLOCK_MAX_WIDTH_PX:
+                reasons.append(
+                    f"ancho {block_width}px fuera de [2, {DEFAULT_DARK_BLOCK_MAX_WIDTH_PX}]"
+                )
+
+            low = max(0, start - 2)
+            high = min(int(gray.shape[1]), end + 3)
+            region = vertical_mask[:, low:high]
+            row_support = region.mean(dim=1)
+            valid_rows = row_support >= 0.20
+            valid_count = int(valid_rows.sum().item())
+            if valid_count < 3:
+                reasons.append("menos de tres filas con soporte")
+                y_min = y_max = span = continuity = 0.0
+                slope_value = 0.0
+                intercept_value = float(0.5 * (start + end))
+            else:
+                rows_local = torch.where(valid_rows)[0].to(torch.float32)
+                y_min = float(rows_local.min().item())
+                y_max = float(rows_local.max().item())
+                span = y_max - y_min + 1.0
+                continuity = valid_count / max(1.0, span)
+                if span < DEFAULT_DARK_BLOCK_MIN_SPAN_PX:
+                    reasons.append(
+                        f"tramo vertical {span:.1f}px < {DEFAULT_DARK_BLOCK_MIN_SPAN_PX:.0f}px"
+                    )
+                if continuity < DEFAULT_DARK_BLOCK_MIN_CONTINUITY:
+                    reasons.append(
+                        f"continuidad {continuity:.3f} < {DEFAULT_DARK_BLOCK_MIN_CONTINUITY:.3f}"
+                    )
+                columns = torch.arange(low, high, device=gray.device, dtype=torch.float32)
+                weights = region[valid_rows]
+                centers = (weights * columns).sum(dim=1) / weights.sum(dim=1).clamp_min(1.0)
+                rows = torch.where(valid_rows)[0].to(torch.float32)
+                centered_rows = rows - rows.mean()
+                slope = (
+                    centered_rows * (centers - centers.mean())
+                ).sum() / centered_rows.square().sum().clamp_min(1e-6)
+                intercept = centers.mean() - slope * rows.mean()
+                slope_value = float(slope.item())
+                intercept_value = float(intercept.item())
+
+            axis_x = slope_value * contact_y + intercept_value
+            reach_gap = max(0.0, strip_y_top - y_max)
+            aspect = span / max(1.0, block_width)
+            if reach_gap > DEFAULT_DARK_BLOCK_CONTACT_TOLERANCE_PX:
+                reasons.append(
+                    f"termina {reach_gap:.1f}px antes del borde superior del patín"
+                )
+            if abs(slope_value) > DEFAULT_DARK_BLOCK_MAX_SLOPE:
+                reasons.append(
+                    f"pendiente {slope_value:.3f} excede {DEFAULT_DARK_BLOCK_MAX_SLOPE:.3f}"
+                )
+            if aspect < DEFAULT_DARK_BLOCK_MIN_ASPECT:
+                reasons.append(
+                    f"aspecto vertical {aspect:.2f} < {DEFAULT_DARK_BLOCK_MIN_ASPECT:.2f}"
+                )
+            if not contact_x_bounds[0] <= axis_x <= contact_x_bounds[1]:
+                reasons.append(
+                    f"contacto x={axis_x:.1f} fuera del patín "
+                    f"[{contact_x_bounds[0]:.1f}, {contact_x_bounds[1]:.1f}]"
+                )
+
+            span_score = min(1.0, span / max(DEFAULT_DARK_BLOCK_MIN_SPAN_PX, 0.55 * support_bottom))
+            aspect_score = min(1.0, aspect / 4.0)
+            verticality = max(0.0, 1.0 - abs(slope_value) / DEFAULT_DARK_BLOCK_MAX_SLOPE)
+            reach_score = max(
+                0.0,
+                1.0 - reach_gap / DEFAULT_DARK_BLOCK_CONTACT_TOLERANCE_PX,
+            )
+            geometry_score = (
+                0.30 * continuity
+                + 0.25 * span_score
+                + 0.20 * verticality
+                + 0.15 * aspect_score
+                + 0.10 * reach_score
+            )
+            strip = {
+                "a": slope_value,
+                "b": intercept_value,
+                "support": continuity,
+                "y_min": y_min,
+                "y_max": max(y_max, contact_y) if not reasons else y_max,
+                "support_y_max": y_max,
+                "width": block_width,
+                "span": span,
+                "continuity": continuity,
+                "aspect": aspect,
+                "reach_gap": reach_gap,
+                "axis_x": axis_x,
+                "geometry_score": geometry_score,
+                "kind": "single",
+                "source": "dark_block",
+            }
+            if reasons:
+                result["rejections"].append(
+                    {"x": axis_x, "width": block_width, "reasons": reasons}
+                )
+            else:
+                strips.append(strip)
+
+        strips.sort(key=lambda strip: strip["axis_x"])
+        result["strips"] = strips
+        if not strips:
+            return result
+
+        compatible_pairs: list[dict[str, Any]] = []
+        pair_rejections: list[dict[str, Any]] = []
+        for index in range(len(strips) - 1):
+            left, right = strips[index], strips[index + 1]
+            gap = right["axis_x"] - left["axis_x"]
+            overlap = max(
+                0.0,
+                min(left["support_y_max"], right["support_y_max"])
+                - max(left["y_min"], right["y_min"])
+                + 1.0,
+            )
+            overlap_ratio = overlap / max(1.0, min(left["span"], right["span"]))
+            reasons: list[str] = []
+            if not 3.0 <= gap <= DEFAULT_DARK_BLOCK_PAIR_MAX_GAP_PX:
+                reasons.append(
+                    f"separación {gap:.1f}px fuera de [3, {DEFAULT_DARK_BLOCK_PAIR_MAX_GAP_PX:.0f}]"
+                )
+            if abs(left["a"] - right["a"]) > DEFAULT_DARK_BLOCK_PAIR_SLOPE_TOLERANCE:
+                reasons.append("pendientes incompatibles")
+            if overlap_ratio < 0.60:
+                reasons.append(f"solapamiento vertical {overlap_ratio:.3f} < 0.600")
+            if reasons:
+                pair_rejections.append(
+                    {"left": index, "right": index + 1, "reasons": reasons}
+                )
+                continue
+
+            pair_a = 0.5 * (left["a"] + right["a"])
+            pair_b = 0.5 * (left["b"] + right["b"])
+            compatible_pairs.append(
+                {
+                    "a": pair_a,
+                    "b": pair_b,
+                    "support": min(left["support"], right["support"]),
+                    "y_min": max(left["y_min"], right["y_min"]),
+                    "y_max": contact_y,
+                    "support_y_max": min(
+                        left["support_y_max"], right["support_y_max"]
+                    ),
+                    "width": gap,
+                    "span": overlap,
+                    "continuity": min(left["continuity"], right["continuity"]),
+                    "aspect": overlap / max(1.0, gap),
+                    "reach_gap": max(left["reach_gap"], right["reach_gap"]),
+                    "axis_x": pair_a * contact_y + pair_b,
+                    "geometry_score": min(
+                        1.0,
+                        0.5 * (left["geometry_score"] + right["geometry_score"]) + 0.08,
+                    ),
+                    "kind": "pair",
+                    "members": (index, index + 1),
+                    "source": "dark_block",
+                }
+            )
+
+        result["pairs"] = {
+            "compatible": compatible_pairs,
+            "rejections": pair_rejections,
+        }
+        paired_members: set[int] = set()
+        selected_pairs: list[dict[str, Any]] = []
+        for pair in sorted(
+            compatible_pairs,
+            key=lambda candidate: candidate["geometry_score"],
+            reverse=True,
+        ):
+            left_index, right_index = pair["members"]
+            if left_index in paired_members or right_index in paired_members:
+                continue
+            paired_members.update((left_index, right_index))
+            selected_pairs.append(pair)
+
+        candidates = list(selected_pairs)
+        candidates.extend(
+            strip for index, strip in enumerate(strips) if index not in paired_members
+        )
+
+        reference_x = self._previous_axis_x
+        max_jump = max(24.0, 4.0 * self.temporal_max_jump_px)
+        scored: list[dict[str, Any]] = []
+        search_width = max(1.0, contact_x_bounds[1] - contact_x_bounds[0])
+        for candidate in candidates:
+            center_distance = abs(candidate["axis_x"] - target_x)
+            center_score = max(0.0, 1.0 - center_distance / search_width)
+            if reference_x is None:
+                candidate["axis_distance"] = center_distance
+                candidate["axis_score"] = candidate["geometry_score"] + 0.04 * center_score
+            else:
+                temporal_distance = abs(candidate["axis_x"] - reference_x)
+                candidate["axis_distance"] = temporal_distance
+                if temporal_distance > max_jump:
+                    result["rejections"].append(
+                        {
+                            "x": candidate["axis_x"],
+                            "width": candidate["width"],
+                            "reasons": [
+                                f"salto lateral {temporal_distance:.1f}px > {max_jump:.1f}px"
+                            ],
+                        }
+                    )
+                    continue
+                temporal_score = max(0.0, 1.0 - temporal_distance / max_jump)
+                candidate["axis_score"] = (
+                    0.80 * candidate["geometry_score"] + 0.20 * temporal_score
+                )
+            scored.append(candidate)
+
+        result["candidates"] = scored
+        if not scored:
+            result["reason"] = "candidatos geométricos rechazados por continuidad temporal"
+            return result
+
+        selected = max(scored, key=lambda candidate: candidate["axis_score"])
+        result.update(
+            {
+                "state": "VALID",
+                "reason": f"perfil oscuro vertical {selected['kind']} seleccionado",
+                "selected": selected,
+            }
+        )
+        return result
+
+    def _select_axis(
+        self,
+        groups: list[dict[str, Any]],
+        *,
+        target_x: float,
+        contact_y: float,
+        contact_x_bounds: tuple[float, float],
+    ) -> dict[str, Any] | None:
         if not groups:
             return None
-        return max(groups, key=lambda group: (group["support"], -abs(group["b"])))
+
+        reference_x = self._previous_axis_x
+        candidates: list[dict[str, Any]] = []
+        for group in groups:
+            axis_x = group["a"] * contact_y + group["b"]
+            if not contact_x_bounds[0] <= axis_x <= contact_x_bounds[1]:
+                continue
+            distance = abs(axis_x - (reference_x if reference_x is not None else target_x))
+            if reference_x is not None and distance > self.profile_axis_max_distance_px:
+                continue
+            group["axis_x"] = axis_x
+            group["axis_distance"] = distance
+            distance_weight = self.profile_axis_distance_weight if reference_x is not None else 0.05
+            distance_scale = (
+                self.profile_axis_max_distance_px
+                if reference_x is not None
+                else max(1.0, contact_x_bounds[1] - contact_x_bounds[0])
+            )
+            group["axis_score"] = group["support"] - distance_weight * (
+                distance / distance_scale
+            )
+            group["source"] = "signed_edges"
+            candidates.append(group)
+
+        if not candidates:
+            return None
+        return max(candidates, key=lambda group: group["axis_score"])
 
     def _axis_line(self, axis: dict[str, Any]) -> LineSegment | None:
         y_start = axis["y_min"]

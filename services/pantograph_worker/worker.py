@@ -267,6 +267,9 @@ class PantographWorker:
         while not self._stop_event.is_set():
             reader: GstFrameReader | None = None
             try:
+                reset_detector = getattr(self._processor.detector, "reset", None)
+                if callable(reset_detector):
+                    reset_detector()
                 reader = self._reader_factory(self._camera)
                 self._status.set_source_state("connecting")
                 reader.connect()

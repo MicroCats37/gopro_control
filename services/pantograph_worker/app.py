@@ -40,8 +40,9 @@ DOUBLE_EDGE_THICKNESS_ENV = "PANTOGRAPH_DOUBLE_EDGE_THICKNESS_PX"
 DOUBLE_EDGE_TOLERANCE_ENV = "PANTOGRAPH_DOUBLE_EDGE_TOLERANCE_PX"
 DOUBLE_EDGE_MIN_SUPPORT_ENV = "PANTOGRAPH_DOUBLE_EDGE_MIN_SUPPORT"
 DOUBLE_EDGE_AMBIGUITY_ENV = "PANTOGRAPH_DOUBLE_EDGE_AMBIGUITY_MARGIN"
+DOUBLE_EDGE_GRADIENT_ENV = "PANTOGRAPH_DOUBLE_EDGE_GRADIENT_THRESHOLD"
+DOUBLE_EDGE_DARK_CONTRAST_ENV = "PANTOGRAPH_DOUBLE_EDGE_DARK_CONTRAST_REFERENCE"
 DOUBLE_EDGE_STRIP_ROI_ENV = "PANTOGRAPH_DOUBLE_EDGE_STRIP_ROI"
-DOUBLE_EDGE_PROFILES_ROI_ENV = "PANTOGRAPH_DOUBLE_EDGE_PROFILES_ROI"
 
 
 def _optional_float(name: str) -> float | None:
@@ -72,25 +73,25 @@ def _detector_kwargs(detector_name: str) -> dict:
     kwargs: dict = {
         "expected_thickness_px": 37.0,
         "thickness_tolerance_px": 6.0,
-        "min_support_fraction": 0.10,
+        "gradient_threshold": 0.06,
+        "min_support_fraction": 0.08,
         "ambiguity_margin": 0.05,
-        "strip_roi": (420, 170, 940, 270),
-        "profiles_roi": (256, 72, 1024, 240),
+        "dark_contrast_reference": 0.04,
+        "strip_roi": (420, 140, 940, 285),
     }
     mapping = {
         "expected_thickness_px": DOUBLE_EDGE_THICKNESS_ENV,
         "thickness_tolerance_px": DOUBLE_EDGE_TOLERANCE_ENV,
         "min_support_fraction": DOUBLE_EDGE_MIN_SUPPORT_ENV,
         "ambiguity_margin": DOUBLE_EDGE_AMBIGUITY_ENV,
+        "gradient_threshold": DOUBLE_EDGE_GRADIENT_ENV,
+        "dark_contrast_reference": DOUBLE_EDGE_DARK_CONTRAST_ENV,
     }
     for parameter, variable in mapping.items():
         value = _optional_float(variable)
         if value is not None:
             kwargs[parameter] = value
-    roi_mapping = {
-        "strip_roi": DOUBLE_EDGE_STRIP_ROI_ENV,
-        "profiles_roi": DOUBLE_EDGE_PROFILES_ROI_ENV,
-    }
+    roi_mapping = {"strip_roi": DOUBLE_EDGE_STRIP_ROI_ENV}
     for parameter, variable in roi_mapping.items():
         raw = os.getenv(variable)
         if not raw:
