@@ -25,11 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from services.pantograph_worker.geometry import (
-    AxisProjection,
-    Point,
-    project_point_on_axis,
-)
+from services.pantograph_worker.geometry import Point, project_point_on_axis
 
 SCHEMA_VERSION = 1
 DEFAULT_SPAN_MM = 600.0
@@ -263,6 +259,28 @@ class CentralityMeasurement:
         }
 
 
+def measure_contact_on_axis(
+    contact_point: Point,
+    axis_start: Point,
+    axis_end: Point,
+    span_mm: float,
+) -> CentralityMeasurement:
+    """Measure a contact against a detected physical work axis."""
+
+    projection = project_point_on_axis(contact_point, axis_start, axis_end)
+    half_span = span_mm / 2.0
+    position_mm = projection.parameter * span_mm
+    offset_mm = position_mm - half_span
+    return CentralityMeasurement(
+        position_mm=position_mm,
+        offset_mm=offset_mm,
+        centrality=offset_mm / half_span,
+        in_range=projection.in_range,
+        perpendicular_mm=projection.perpendicular * span_mm / projection.axis_length,
+        projected_point=projection.point,
+    )
+
+
 @dataclass(frozen=True)
 class PantographCalibration:
     """Calibración completa de una cámara: ROI + eje de trabajo."""
@@ -295,26 +313,11 @@ class PantographCalibration:
         """Mide la centralidad de un punto de contacto (en píxel)."""
 
         axis_start, axis_end = self.axis_pixels(width, height)
-        projection: AxisProjection = project_point_on_axis(
+        return measure_contact_on_axis(
             contact_point,
             axis_start,
             axis_end,
-        )
-
-        span_mm = self.work_axis.span_mm
-        half_span = span_mm / 2.0
-
-        position_mm = projection.parameter * span_mm
-        offset_mm = position_mm - half_span
-        centrality = offset_mm / half_span
-
-        return CentralityMeasurement(
-            position_mm=position_mm,
-            offset_mm=offset_mm,
-            centrality=centrality,
-            in_range=projection.in_range,
-            perpendicular_mm=projection.perpendicular * span_mm / projection.axis_length,
-            projected_point=projection.point,
+            self.work_axis.span_mm,
         )
 
     # ------------------------------------------------------------------

@@ -28,6 +28,7 @@ from services.pantograph_worker.calibration import (
     CentralityMeasurement,
     NormalizedRect,
     PantographCalibration,
+    measure_contact_on_axis,
 )
 from services.pantograph_worker.contracts import (
     AngleState,
@@ -70,6 +71,8 @@ class Detection:
     confidence: float = 0.0
     notes: str = ""
     contact_point: Point | None = None
+    work_axis: LineSegment | None = None
+    work_axis_span_mm: float | None = None
 
 
 class GeometryDetector(Protocol):
@@ -597,6 +600,11 @@ class KorniaPantographProcessor:
             if detection.contact_point is not None
             else None
         )
+        work_axis = (
+            _translate_segment(detection.work_axis, origin)
+            if detection.work_axis is not None
+            else None
+        )
 
         arms = select_pantograph_arms(
             lines,
@@ -617,6 +625,7 @@ class KorniaPantographProcessor:
         measurement, centrality_state, validity_reason = self._centrality(
             detection,
             contact,
+            work_axis,
             frame_size,
             calibration,
         )
@@ -648,13 +657,11 @@ class KorniaPantographProcessor:
         self,
         detection: Detection,
         contact: Point | None,
+        work_axis: LineSegment | None,
         frame_size: tuple[int, int] | None,
         calibration: PantographCalibration | None,
     ) -> tuple[CentralityMeasurement | None, CentralityState, str | None]:
         """Mide la centralidad del contacto y explica su estado."""
-
-        if calibration is None:
-            return None, "unavailable", "no hay calibración cargada"
 
         if frame_size is None:
             return None, "unavailable", "no se pudo determinar el tamaño del fotograma"
@@ -669,7 +676,17 @@ class KorniaPantographProcessor:
         if detection.confidence < self._min_confidence:
             return None, "unavailable", "confianza por debajo del mínimo"
 
-        measurement = calibration.measure(contact, frame_size[0], frame_size[1])
+        if work_axis is not None and detection.work_axis_span_mm is not None:
+            measurement = measure_contact_on_axis(
+                contact,
+                (work_axis.x1, work_axis.y1),
+                (work_axis.x2, work_axis.y2),
+                detection.work_axis_span_mm,
+            )
+        elif calibration is not None:
+            measurement = calibration.measure(contact, frame_size[0], frame_size[1])
+        else:
+            return None, "unavailable", "no hay calibración cargada"
 
         if getattr(self._detector, "validated", False):
             return measurement, "ok", None
@@ -754,6 +771,16 @@ def build_processor(
 
         return KorniaPantographProcessor(
             KorniaDoubleEdgeDetector(**kwargs),
+            calibration=calibration,
+        )
+
+    if detector_name == "kornia-mask-first":
+        from services.pantograph_worker.mask_first import (
+            KorniaMaskFirstDetector,
+        )
+
+        return KorniaPantographProcessor(
+            KorniaMaskFirstDetector(**kwargs),
             calibration=calibration,
         )
 
