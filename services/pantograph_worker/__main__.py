@@ -10,6 +10,11 @@ import argparse
 import os
 
 from services.pantograph_worker.app import app
+from services.pantograph_worker.registry import (
+    DEFAULT_DETECTOR_NAME,
+    DETECTOR_ENV,
+    processor_names,
+)
 
 
 def main() -> None:
@@ -23,19 +28,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--detector",
-        default=os.getenv("PANTOGRAPH_DETECTOR", "none"),
-        choices=[
-            "none",
-            "kornia-gradient-orientation",
-            "kornia-contact-strip",
-            "kornia-double-edge",
-        ],
+        default=os.getenv(DETECTOR_ENV, DEFAULT_DETECTOR_NAME),
+        choices=list(processor_names()),
     )
     args = parser.parse_args()
 
     if args.source_file:
         os.environ["PANTOGRAPH_SOURCE_FILE"] = args.source_file
-    os.environ["PANTOGRAPH_DETECTOR"] = args.detector
+    os.environ[DETECTOR_ENV] = args.detector
 
     import uvicorn
 

@@ -11,6 +11,13 @@ Dos formatos, los dos versionados:
   ``schema_version``.
 - ``<camera>-centrality.csv``: cabecera fija + una fila por muestra.
 
+**Schema v2** (2026-12-23): las filas JSON llevan ``schema_version=2`` y los
+tiempos por etapa (``inference_ms``, ``overlay_ms``, ``encode_publish_ms``,
+``total_ms``). En el CSV las columnas nuevas van **al final**: las de
+siempre se quedan donde estaban y conservan su significado, así que un
+lector de la v1 sigue leyendo las mismas columnas en las mismas posiciones.
+``latency_ms`` sigue siendo el tiempo total.
+
 El destino se configura con ``PANTOGRAPH_REPORT_DIR``. Sin esa variable no
 se escribe nada.
 """
@@ -27,9 +34,10 @@ from pathlib import Path
 
 from services.pantograph_worker.contracts import ProcessingResult
 
-REPORT_SCHEMA_VERSION = 1
+REPORT_SCHEMA_VERSION = 2
 REPORT_DIR_ENV = "PANTOGRAPH_REPORT_DIR"
 
+#: Las columnas de siempre, en su sitio de siempre. Las nuevas van detrás.
 CSV_COLUMNS = (
     "schema_version",
     "camera_id",
@@ -46,6 +54,16 @@ CSV_COLUMNS = (
     "detector",
     "calibration_version",
     "validity_reason",
+    # --- schema v2 (añadidas al final) ---
+    "latency_ms",
+    "inference_ms",
+    "overlay_ms",
+    "encode_publish_ms",
+    "total_ms",
+    "publication_enabled",
+    "algorithm_version",
+    "conformant",
+    "accuracy_validated",
 )
 
 
@@ -67,6 +85,16 @@ class CentralitySample:
     detector: str = "none"
     calibration_version: int | None = None
     validity_reason: str | None = None
+    # --- schema v2 ---
+    latency_ms: float | None = None
+    inference_ms: float | None = None
+    overlay_ms: float | None = None
+    encode_publish_ms: float | None = None
+    total_ms: float | None = None
+    publication_enabled: bool = True
+    algorithm_version: str | None = None
+    conformant: bool = False
+    accuracy_validated: bool = False
     schema_version: int = REPORT_SCHEMA_VERSION
 
     @classmethod
@@ -78,6 +106,14 @@ class CentralitySample:
         source_kind: str,
         source_ref: str = "",
         recorded_at: str | None = None,
+        inference_ms: float | None = None,
+        overlay_ms: float | None = None,
+        encode_publish_ms: float | None = None,
+        total_ms: float | None = None,
+        publication_enabled: bool = True,
+        algorithm_version: str | None = None,
+        conformant: bool = False,
+        accuracy_validated: bool = False,
     ) -> "CentralitySample":
         """Construye la muestra a partir del resultado de procesamiento."""
 
@@ -96,6 +132,15 @@ class CentralitySample:
             detector=result.detector,
             calibration_version=result.calibration_version,
             validity_reason=result.validity_reason,
+            latency_ms=total_ms,
+            inference_ms=inference_ms,
+            overlay_ms=overlay_ms,
+            encode_publish_ms=encode_publish_ms,
+            total_ms=total_ms,
+            publication_enabled=publication_enabled,
+            algorithm_version=algorithm_version,
+            conformant=conformant,
+            accuracy_validated=accuracy_validated,
         )
 
     def to_dict(self) -> dict:
@@ -115,6 +160,15 @@ class CentralitySample:
             "detector": self.detector,
             "calibration_version": self.calibration_version,
             "validity_reason": self.validity_reason,
+            "latency_ms": self.latency_ms,
+            "inference_ms": self.inference_ms,
+            "overlay_ms": self.overlay_ms,
+            "encode_publish_ms": self.encode_publish_ms,
+            "total_ms": self.total_ms,
+            "publication_enabled": self.publication_enabled,
+            "algorithm_version": self.algorithm_version,
+            "conformant": self.conformant,
+            "accuracy_validated": self.accuracy_validated,
         }
 
     def to_csv_row(self) -> list:

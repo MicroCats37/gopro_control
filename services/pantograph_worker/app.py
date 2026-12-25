@@ -23,93 +23,21 @@ from services.pantograph_worker.config import (
     PantographCameraCatalog,
     UnknownCameraError,
 )
-from services.pantograph_worker.gstreamer_source import (
+from services.pantograph_worker.sources.gstreamer import (
     build_file_pipeline,
     build_rtsp_pipeline,
     probe_pipeline,
     probe_video_codec,
 )
 from services.pantograph_worker.mjpeg import MIXED_CONTENT_TYPE, multipart_stream
-from services.pantograph_worker.processing import build_processor
+from services.pantograph_worker.registry import (
+    ProcessorConfigError,
+    build_configured_processor,
+)
 from services.pantograph_worker.reports import build_report_writer
 from services.pantograph_worker.worker import PantographWorker, WorkerSource
 
-DETECTOR_ENV = "PANTOGRAPH_DETECTOR"
 SOURCE_FILE_ENV = "PANTOGRAPH_SOURCE_FILE"
-DOUBLE_EDGE_THICKNESS_ENV = "PANTOGRAPH_DOUBLE_EDGE_THICKNESS_PX"
-DOUBLE_EDGE_TOLERANCE_ENV = "PANTOGRAPH_DOUBLE_EDGE_TOLERANCE_PX"
-DOUBLE_EDGE_MIN_SUPPORT_ENV = "PANTOGRAPH_DOUBLE_EDGE_MIN_SUPPORT"
-DOUBLE_EDGE_AMBIGUITY_ENV = "PANTOGRAPH_DOUBLE_EDGE_AMBIGUITY_MARGIN"
-DOUBLE_EDGE_GRADIENT_ENV = "PANTOGRAPH_DOUBLE_EDGE_GRADIENT_THRESHOLD"
-DOUBLE_EDGE_DARK_CONTRAST_ENV = "PANTOGRAPH_DOUBLE_EDGE_DARK_CONTRAST_REFERENCE"
-DOUBLE_EDGE_STRIP_ROI_ENV = "PANTOGRAPH_DOUBLE_EDGE_STRIP_ROI"
-
-
-def _optional_float(name: str) -> float | None:
-    """Lee un umbral opcional del entorno; vacío o inválido significa default."""
-
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return None
-    try:
-        return float(raw)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"{name} no es un número: {raw!r}",
-        ) from exc
-
-
-def _detector_kwargs(detector_name: str) -> dict:
-    """Umbrales opcionales del detector de doble borde.
-
-    Los defaults del detector se mantienen si la variable no está definida, así
-    que el servicio no cambia de comportamiento por añadir esta opción.
-    """
-
-    if detector_name != "kornia-double-edge":
-        return {}
-
-    kwargs: dict = {
-        "expected_thickness_px": 37.0,
-        "thickness_tolerance_px": 6.0,
-        "gradient_threshold": 0.06,
-        "min_support_fraction": 0.08,
-        "ambiguity_margin": 0.05,
-        "dark_contrast_reference": 0.04,
-        "strip_roi": (420, 140, 940, 285),
-    }
-    mapping = {
-        "expected_thickness_px": DOUBLE_EDGE_THICKNESS_ENV,
-        "thickness_tolerance_px": DOUBLE_EDGE_TOLERANCE_ENV,
-        "min_support_fraction": DOUBLE_EDGE_MIN_SUPPORT_ENV,
-        "ambiguity_margin": DOUBLE_EDGE_AMBIGUITY_ENV,
-        "gradient_threshold": DOUBLE_EDGE_GRADIENT_ENV,
-        "dark_contrast_reference": DOUBLE_EDGE_DARK_CONTRAST_ENV,
-    }
-    for parameter, variable in mapping.items():
-        value = _optional_float(variable)
-        if value is not None:
-            kwargs[parameter] = value
-    roi_mapping = {"strip_roi": DOUBLE_EDGE_STRIP_ROI_ENV}
-    for parameter, variable in roi_mapping.items():
-        raw = os.getenv(variable)
-        if not raw:
-            continue
-        try:
-            values = tuple(int(part.strip()) for part in raw.split(","))
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=500,
-                detail=f"{variable} debe ser x1,y1,x2,y2: {raw!r}",
-            ) from exc
-        if len(values) != 4:
-            raise HTTPException(
-                status_code=500,
-                detail=f"{variable} debe tener 4 enteros: {raw!r}",
-            )
-        kwargs[parameter] = values
-    return kwargs
 
 app = FastAPI(
     title="Pantograph Worker API",
@@ -234,23 +162,18 @@ def _worker(
             worker = None
 
     if worker is None:
-        configured_detector = os.getenv(DETECTOR_ENV, "none")
-        detector_name = (
-            "kornia-double-edge"
-            if configured_detector == "kornia-contact-strip"
-            else configured_detector
-        )
         source = WorkerSource.file(source_file) if source_file else _source()
         loaded = calibration if calibration is not None else _calibration(camera)
+
+        try:
+            processor = build_configured_processor(calibration=loaded)
+        except ProcessorConfigError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
         worker = PantographWorker(
             camera,
             source=source,
-            processor=build_processor(
-                detector_name,
-                calibration=loaded,
-                **_detector_kwargs(detector_name),
-            ),
+            processor=processor,
             calibration=loaded,
             report_writer=build_report_writer(
                 camera.camera_id,

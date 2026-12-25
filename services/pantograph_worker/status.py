@@ -47,6 +47,14 @@ class WorkerStatusTracker:
         self._centrality_in_range: bool | None = None
         self._calibration_version: int | None = None
         self._validity_reason: str | None = None
+        self._inference_ms: float | None = None
+        self._overlay_ms: float | None = None
+        self._encode_publish_ms: float | None = None
+        self._total_ms: float | None = None
+        self._publication_enabled: bool = True
+        self._algorithm_version: str | None = None
+        self._conformant: bool = False
+        self._accuracy_validated: bool = False
 
     @property
     def camera_id(self) -> str:
@@ -74,6 +82,14 @@ class WorkerStatusTracker:
         angle_degrees: float | None,
         confidence: float,
         angle_state: AngleState,
+        inference_ms: float | None = None,
+        overlay_ms: float | None = None,
+        encode_publish_ms: float | None = None,
+        total_ms: float | None = None,
+        publication_enabled: bool = True,
+        algorithm_version: str | None = None,
+        conformant: bool = False,
+        accuracy_validated: bool = False,
         detector: str = "none",
         notes: str = "",
         contact_point: Point | None = None,
@@ -86,7 +102,11 @@ class WorkerStatusTracker:
         calibration_version: int | None = None,
         validity_reason: str | None = None,
     ) -> None:
-        """Registra una imagen procesada y recalcula el FPS."""
+        """Registra una imagen procesada y recalcula el FPS.
+
+        ``latency_ms`` conserva su significado de siempre —el tiempo total
+        del fotograma— y los tiempos por etapa se guardan aparte.
+        """
 
         now = time.monotonic()
         with self._lock:
@@ -96,6 +116,14 @@ class WorkerStatusTracker:
             self._confidence = confidence
             self._angle_state = angle_state
             self._latency_ms = latency_ms
+            self._inference_ms = inference_ms
+            self._overlay_ms = overlay_ms
+            self._encode_publish_ms = encode_publish_ms
+            self._total_ms = total_ms if total_ms is not None else latency_ms
+            self._publication_enabled = publication_enabled
+            self._algorithm_version = algorithm_version
+            self._conformant = conformant
+            self._accuracy_validated = accuracy_validated
             self._detector = detector
             self._notes = notes
             self._contact_point = contact_point
@@ -142,6 +170,14 @@ class WorkerStatusTracker:
                 centrality_in_range=self._centrality_in_range,
                 calibration_version=self._calibration_version,
                 validity_reason=self._validity_reason,
+                inference_ms=self._inference_ms,
+                overlay_ms=self._overlay_ms,
+                encode_publish_ms=self._encode_publish_ms,
+                total_ms=self._total_ms,
+                publication_enabled=self._publication_enabled,
+                algorithm_version=self._algorithm_version,
+                conformant=self._conformant,
+                accuracy_validated=self._accuracy_validated,
             )
 
     def status_dict(self) -> dict:
@@ -176,4 +212,20 @@ class WorkerStatusTracker:
                 centrality_in_range=self._centrality_in_range,
                 calibration_version=self._calibration_version,
                 validity_reason=self._validity_reason,
+                inference_ms=(
+                    round(self._inference_ms, 3) if self._inference_ms is not None else None
+                ),
+                overlay_ms=(
+                    round(self._overlay_ms, 3) if self._overlay_ms is not None else None
+                ),
+                encode_publish_ms=(
+                    round(self._encode_publish_ms, 3)
+                    if self._encode_publish_ms is not None
+                    else None
+                ),
+                total_ms=round(self._total_ms, 3) if self._total_ms is not None else None,
+                publication_enabled=self._publication_enabled,
+                algorithm_version=self._algorithm_version,
+                conformant=self._conformant,
+                accuracy_validated=self._accuracy_validated,
             ).to_dict()

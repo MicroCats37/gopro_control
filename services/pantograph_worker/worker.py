@@ -3,6 +3,15 @@
 El bucle corre en un hilo aparte del servidor HTTP: ``appsink`` es un
 ``pull`` bloqueante y el endpoint MJPEG sólo lee la última imagen del
 almacén.
+
+El fotograma pasa por dos etapas bien separadas:
+
+- **inferencia**: tensorizar y procesar. Siempre ocurre.
+- **publicación**: overlay, JPEG y publicación en el almacén. Es opcional:
+  sin publicación el worker sigue midiendo, publicando estado y escribiendo
+  el informe.
+
+Cada etapa lleva su tiempo, y ``latency_ms`` sigue siendo el total.
 """
 
 from __future__ import annotations
@@ -14,25 +23,29 @@ from typing import Any, Callable
 
 from services.pantograph_worker.calibration import PantographCalibration
 from services.pantograph_worker.config import PantographCamera
-from services.pantograph_worker.contracts import ProcessingResult
+from services.pantograph_worker.contracts import ProcessingResult, RawFrame
 from services.pantograph_worker.frame_store import LatestFrameStore
-from services.pantograph_worker.gstreamer_source import (
+from services.pantograph_worker.processors.legacy import (
+    GeometryDetector,
+    KorniaPantographProcessor,
+    NullDetector,
+)
+from services.pantograph_worker.publication import (
+    FramePublisher,
+    PublicationError,
+    PublicationTimings,
+    Publisher,
+)
+from services.pantograph_worker.reports import CentralityReportWriter, CentralitySample
+from services.pantograph_worker.sources.gstreamer import (
     BackoffPolicy,
     GstFrameReader,
     VideoFrame,
     build_file_pipeline,
     build_rtsp_pipeline,
 )
-from services.pantograph_worker.jpeg import encode_jpeg
-from services.pantograph_worker.overlay import draw_overlay
-from services.pantograph_worker.processing import (
-    GeometryDetector,
-    KorniaPantographProcessor,
-    NullDetector,
-)
-from services.pantograph_worker.reports import CentralityReportWriter, CentralitySample
 from services.pantograph_worker.status import WorkerStatusTracker
-from services.pantograph_worker.tensor import buffer_to_tensor, tensor_to_numpy
+from services.pantograph_worker.tensor import RawFrameTensorizer
 
 
 @dataclass(frozen=True)
@@ -68,6 +81,9 @@ class PantographWorker:
         device: str | None = None,
         calibration: PantographCalibration | None = None,
         report_writer: CentralityReportWriter | None = None,
+        publisher: Publisher | None = None,
+        publish: bool = True,
+        tensorizer: RawFrameTensorizer | None = None,
     ) -> None:
         self._camera = camera
         self._source = source or WorkerSource.rtsp()
@@ -92,6 +108,18 @@ class PantographWorker:
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._calibration_lock = threading.Lock()
+        self._last_timestamp_ns: int | None = None
+        # El dispositivo se resuelve una sola vez, al arrancar: el
+        # tensorizador es el único que coloca los tensores.
+        self._tensorizer = tensorizer or RawFrameTensorizer(device=device)
+        # La publicación es opcional: sin publicador no se dibuja el
+        # overlay, no se codifica el JPEG y no se publica el fotograma.
+        if publisher is not None:
+            self._publisher: Publisher | None = publisher
+        elif publish:
+            self._publisher = FramePublisher(self._store)
+        else:
+            self._publisher = None
 
     @property
     def camera(self) -> PantographCamera:
@@ -157,7 +185,7 @@ class PantographWorker:
         self._status.set_source_state("stopped")
 
     def process_frame(self, frame: VideoFrame) -> ProcessingResult:
-        """Procesa un fotograma y publica el resultado.
+        """Procesa un fotograma: inferencia y, si está, publicación.
 
         Se expone para poder ejercitar el camino completo con un fotograma
         sintético, sin GStreamer.
@@ -165,39 +193,42 @@ class PantographWorker:
 
         started = time.perf_counter()
 
-        tensor = buffer_to_tensor(
-            frame.data,
-            frame.width,
-            frame.height,
-            channels=frame.channels,
-            device=self._device,
-        )
-
+        inference_started = time.perf_counter()
         with self._calibration_lock:
+            self.note_frame_timestamp(frame.timestamp_ns)
+            tensor = self._tensorizer.to_tensor(
+                RawFrame(
+                    data=frame.data,
+                    width=frame.width,
+                    height=frame.height,
+                    channels=frame.channels,
+                    timestamp_ns=frame.timestamp_ns,
+                )
+            )
             result = self._processor.process(tensor, timestamp_ns=frame.timestamp_ns)
             calibration = self._calibration
             search_roi = self._processor.search_roi
+        inference_ms = (time.perf_counter() - inference_started) * 1000.0
 
-        rendered = draw_overlay(
-            tensor.float() / 255.0,
-            lines=result.lines,
-            angle_state=result.angle_state,
+        timings, publication_error = self._publish(
+            tensor,
+            result,
             calibration=calibration,
             search_roi=search_roi,
-            detector=result.detector,
-            contact_point=result.contact_point,
-            projected_point=result.projected_point,
-            centrality_state=result.centrality_state,
         )
-        pixels = (rendered.clamp(0.0, 1.0) * 255.0).to(dtype=tensor.dtype).to("cpu")
-        payload = encode_jpeg(tensor_to_numpy(pixels))
+        total_ms = (time.perf_counter() - started) * 1000.0
 
-        self._store.publish(payload, content_type="image/jpeg")
-
-        latency_ms = (time.perf_counter() - started) * 1000.0
         self._status.record_frame(
             timestamp_ns=frame.timestamp_ns,
-            latency_ms=latency_ms,
+            latency_ms=total_ms,
+            inference_ms=inference_ms,
+            overlay_ms=timings.overlay_ms,
+            encode_publish_ms=timings.encode_publish_ms,
+            total_ms=total_ms,
+            publication_enabled=self._publisher is not None,
+            algorithm_version=self._processor.metadata.algorithm_version,
+            conformant=self._processor.metadata.conformant,
+            accuracy_validated=self._processor.metadata.accuracy_validated,
             angle_degrees=result.angle_degrees,
             confidence=result.confidence,
             angle_state=result.angle_state,
@@ -214,11 +245,78 @@ class PantographWorker:
             validity_reason=result.validity_reason,
         )
 
-        self._write_sample(result)
+        if publication_error is not None:
+            # La inferencia ya está: el fallo de publicación se acota aquí.
+            self._status.record_error(publication_error)
+
+        self._write_sample(result, timings, inference_ms, total_ms)
 
         return result
 
-    def _write_sample(self, result: ProcessingResult) -> None:
+    def _publish(
+        self,
+        tensor: Any,
+        result: ProcessingResult,
+        *,
+        calibration: PantographCalibration | None,
+        search_roi: Any,
+    ) -> tuple[PublicationTimings, str | None]:
+        """Publica el fotograma si hay publicación.
+
+        Devuelve los tiempos de la etapa y el error, si lo hubo. Un fallo de
+        publicación **no** se lleva por delante la inferencia: el fotograma
+        ya está medido y se sigue publicando el estado.
+        """
+
+        publisher = self._publisher
+        if publisher is None:
+            return PublicationTimings(), None
+
+        try:
+            return (
+                publisher.publish(
+                    tensor,
+                    result,
+                    calibration=calibration,
+                    search_roi=search_roi,
+                ),
+                None,
+            )
+        except PublicationError as exc:
+            return (
+                PublicationTimings(
+                    overlay_ms=exc.overlay_ms,
+                    encode_publish_ms=exc.encode_publish_ms,
+                ),
+                str(exc),
+            )
+
+    def note_frame_timestamp(self, timestamp_ns: int) -> bool:
+        """Registra el reloj del fotograma y reinicia si retrocede.
+
+        Una regresión de tiempo significa que la fuente se reinició o que se
+        encadenó otro clip: el estado temporal anterior ya no vale y hay que
+        olvidarlo. ``reset()`` es idempotente y nunca se llama por fotograma.
+
+        Devuelve ``True`` si hubo un reinicio.
+        """
+
+        previous = self._last_timestamp_ns
+        self._last_timestamp_ns = timestamp_ns
+
+        if previous is not None and timestamp_ns < previous:
+            self._processor.reset()
+            return True
+
+        return False
+
+    def _write_sample(
+        self,
+        result: ProcessingResult,
+        timings: PublicationTimings,
+        inference_ms: float,
+        total_ms: float,
+    ) -> None:
         """Guarda la muestra de centralidad, si hay informe configurado."""
 
         if self._report is None:
@@ -229,6 +327,14 @@ class PantographWorker:
             camera_id=self._camera.camera_id,
             source_kind=self._source.kind,
             source_ref=self._source_ref(),
+            inference_ms=inference_ms,
+            overlay_ms=timings.overlay_ms,
+            encode_publish_ms=timings.encode_publish_ms,
+            total_ms=total_ms,
+            publication_enabled=self._publisher is not None,
+            algorithm_version=self._processor.metadata.algorithm_version,
+            conformant=self._processor.metadata.conformant,
+            accuracy_validated=self._processor.metadata.accuracy_validated,
         )
 
         try:
@@ -267,9 +373,11 @@ class PantographWorker:
         while not self._stop_event.is_set():
             reader: GstFrameReader | None = None
             try:
-                reset_detector = getattr(self._processor.detector, "reset", None)
-                if callable(reset_detector):
-                    reset_detector()
+                # El procesador se construye una vez y se reutiliza: antes de
+                # cada conexión se olvida su estado temporal (rastreadores,
+                # cachés) para no arrastrar geometría de otra sesión.
+                self._processor.reset()
+                self._last_timestamp_ns = None
                 reader = self._reader_factory(self._camera)
                 self._status.set_source_state("connecting")
                 reader.connect()

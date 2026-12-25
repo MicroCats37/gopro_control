@@ -1,0 +1,45 @@
+{
+  "algorithm": "mask-first-catenary",
+  "algorithm_version": "16.1",
+  "canonical_source": {
+    "description": "Experimento local que define el camino canónico v16.1 (máscara, banco de pendientes, propuestas, corredores, ajuste robusto, caché de línea y rastreador de contacto).",
+    "path": "C:\\Users\\Usuario\\AppData\\Local\\Temp\\opencode\\mask_first_catenary_experiment.py",
+    "content_sha256": "ea3dfdf142a3b549b0a884077212d3bd0601177a79814bfbe8796087c1d0bded",
+    "content_bytes": 60246,
+    "remote_copy": "/home/jetson/gopro_media/pantograph_validation/full-width-candidate-20261222/mask_first_catenary_experiment.py",
+    "session": "mask-first-v13-validation-20261223"
+  },
+  "implementation": {
+    "path": "services/pantograph_worker/processors/mask_first_v16_1/algorithm.py",
+    "base_git_sha": "a76dcbc9bcdafa148d4de6c520e5ace9cb5daad4",
+    "revision": "uncommitted-working-tree",
+    "note": "El puerto todavía no está commiteado: el SHA base es el árbol sobre el que se escribió. No se ha ejecutado ninguna vez contra la referencia."
+  },
+  "algorithm_parameters": {
+    "height_limit": 420,
+    "band_bounds": [140, 285],
+    "pantograph_length_cm": 120.0,
+    "line_history_observations": 120,
+    "slopes": [-0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3],
+    "corridor_half_width": 48,
+    "fit_iterations": 3,
+    "fit_estimator": "huber-weights"
+  },
+  "tolerances": {
+    "geometry_px": 1.0,
+    "score": 0.0001,
+    "state_sequences": "identical",
+    "note": "La comparación es por tolerancia, no bit a bit."
+  },
+  "evidence": {
+    "conformant": false,
+    "accuracy_validated": false,
+    "conformance_report": null,
+    "ground_truth_labels_available": 0,
+    "ground_truth_labels_required": 194,
+    "local_cpu_conformance": "pending",
+    "cuda_conformance": "pending",
+    "agx_evidence": "pending",
+    "note": "No se ha ejecutado ningún informe de conformidad contra la referencia y no hay etiquetas de referencia. Este puerto NO afirma conformidad con v16.1 ni precisión validada; el prototipo legacy tampoco. La conformidad en CPU local está pendiente porque el entorno de desarrollo no tiene kornia ni numpy (torch sí, CPU): no se ha instalado nada ni se ha fabricado evidencia. La conformidad en CUDA y la evidencia de la AGX también están pendientes. Las cifras históricas del experimento están en la memoria del proyecto, no aquí: son del experimento, no de este puerto."
+  }
+}

@@ -1,0 +1,91 @@
+{
+  "note": "EJEMPLO SINTÉTICO del formato de registro que usa el arnés de conformidad. NO es evidencia: no procede de ninguna ejecución contra la referencia canónica. Sirve sólo para probar que el arnés compara con tolerancia y señala los fallos.",
+  "expected": [
+    {
+      "frame": 0,
+      "strip_state": "VALID",
+      "line_state": "detected",
+      "frame_state": "candidate_search",
+      "tracking_state": "tentative",
+      "contact_x": 322.5,
+      "contact_y": 180.0,
+      "line_length_px": 468.0,
+      "track_bottom_y": 181.0,
+      "outer_x_bounds": [100.0, 568.0],
+      "proposed_outer_x_bounds": [100.0, 568.0],
+      "score": 0.81
+    },
+    {
+      "frame": 1,
+      "strip_state": "VALID",
+      "line_state": "detected",
+      "frame_state": "candidate_search",
+      "tracking_state": "detected",
+      "contact_x": 323.0,
+      "contact_y": 180.5,
+      "line_length_px": 468.0,
+      "track_bottom_y": 181.0,
+      "outer_x_bounds": [100.0, 568.0],
+      "proposed_outer_x_bounds": [100.0, 568.0],
+      "score": 0.82
+    },
+    {
+      "frame": 2,
+      "strip_state": "VALID",
+      "line_state": "predicted",
+      "frame_state": "candidate_search",
+      "tracking_state": "predicted",
+      "contact_x": null,
+      "contact_y": null,
+      "line_length_px": 468.0,
+      "track_bottom_y": 181.0,
+      "outer_x_bounds": [100.0, 568.0],
+      "proposed_outer_x_bounds": null,
+      "score": null
+    }
+  ],
+  "actual": [
+    {
+      "frame": 0,
+      "strip_state": "VALID",
+      "line_state": "detected",
+      "frame_state": "candidate_search",
+      "tracking_state": "tentative",
+      "contact_x": 322.8,
+      "contact_y": 180.0,
+      "line_length_px": 468.4,
+      "track_bottom_y": 181.0,
+      "outer_x_bounds": [100.0, 568.0],
+      "proposed_outer_x_bounds": [100.0, 568.0],
+      "score": 0.81
+    },
+    {
+      "frame": 1,
+      "strip_state": "VALID",
+      "line_state": "detected",
+      "frame_state": "candidate_search",
+      "tracking_state": "detected",
+      "contact_x": 323.0,
+      "contact_y": 180.5,
+      "line_length_px": 468.0,
+      "track_bottom_y": 181.0,
+      "outer_x_bounds": [100.0, 568.0],
+      "proposed_outer_x_bounds": [100.0, 568.0],
+      "score": 0.82
+    },
+    {
+      "frame": 2,
+      "strip_state": "VALID",
+      "line_state": "predicted",
+      "frame_state": "candidate_search",
+      "tracking_state": "predicted",
+      "contact_x": null,
+      "contact_y": null,
+      "line_length_px": 468.0,
+      "track_bottom_y": 181.0,
+      "outer_x_bounds": [100.0, 568.0],
+      "proposed_outer_x_bounds": null,
+      "score": null
+    }
+  ]
+}

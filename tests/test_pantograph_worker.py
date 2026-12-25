@@ -637,7 +637,7 @@ class GstReaderTests(unittest.TestCase):
     """El lector GStreamer, con un Gst falso: errores del bus y stall."""
 
     def _patch_gst(self):
-        from services.pantograph_worker import gstreamer_source as mod
+        from services.pantograph_worker.sources import gstreamer as mod
 
         class _Gst:
             class MessageType:
@@ -734,7 +734,7 @@ class GstReaderTests(unittest.TestCase):
         self.assertIn("sin fotogramas", str(ctx.exception))
 
     def test_probe_pipeline_reports_error(self):
-        from services.pantograph_worker import gstreamer_source as mod
+        from services.pantograph_worker.sources import gstreamer as mod
 
         class _FakeReader:
             def __init__(self, pipeline, **kwargs):
@@ -758,7 +758,7 @@ class GstReaderTests(unittest.TestCase):
         self.assertIn("RTSP no responde", result["error"])
 
     def test_probe_pipeline_reports_frames(self):
-        from services.pantograph_worker import gstreamer_source as mod
+        from services.pantograph_worker.sources import gstreamer as mod
         from services.pantograph_worker.gstreamer_source import VideoFrame
 
         class _FakeReader:

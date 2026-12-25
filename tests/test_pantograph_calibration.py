@@ -544,7 +544,8 @@ class ReportTests(unittest.TestCase):
 
         payload = sample.to_dict()
 
-        self.assertEqual(payload["schema_version"], 1)
+        # Schema v2: los tiempos por etapa se suman a los campos de siempre.
+        self.assertEqual(payload["schema_version"], 2)
         self.assertEqual(payload["camera_id"], "cam1")
         self.assertEqual(payload["source_kind"], "rtsp")
         self.assertEqual(payload["position_mm"], 120.0)
@@ -579,7 +580,7 @@ class ReportTests(unittest.TestCase):
 
             lines = writer.json_path.read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(len(lines), 2)
-            self.assertEqual(json.loads(lines[0])["schema_version"], 1)
+            self.assertEqual(json.loads(lines[0])["schema_version"], 2)
 
             with writer.csv_path.open(encoding="utf-8", newline="") as stream:
                 rows = list(csv.reader(stream))

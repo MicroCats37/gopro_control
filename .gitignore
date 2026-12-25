@@ -8,6 +8,7 @@ __pycache__/
 # Datos y videos
 data/media/
 videos_gopro/
+localruns/
 *.mp4
 *.MP4
 *.mov
